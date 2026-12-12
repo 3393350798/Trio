@@ -4,7 +4,7 @@
 
 Trio 是一款可视化 AI 编程工具。你可以在画布上连接规划、编码、复核和验证节点，为每一步选择云端或本地模型。
 
-[下载 Windows 版](https://github.com/3393350798/Trio/releases/latest) · [完整源码](./public/) · [工作流快速上手](./public/WORKFLOWS.md) · [自动化测试](./public/tests/)
+[下载 Windows 版](https://github.com/3393350798/Trio/releases/latest) · [工作流快速上手](./WORKFLOWS.md) · [自动化测试](./tests/)
 
 ## Windows 快速开始
 
@@ -16,11 +16,11 @@ Trio 是一款可视化 AI 编程工具。你可以在画布上连接规划、�
 
 ## 从源码启动
 
-项目根目录是仓库中的 **`public/`**。以下命令使用 Windows、Git、Node.js 24 和 npm，首次安装会下载 Electron 运行时。
+以下命令使用 Windows、Git、Node.js 24 和 npm，首次安装会下载 Electron 运行时。
 
 ```sh
 git clone https://github.com/3393350798/Trio.git
-cd Trio/public
+cd Trio
 npm ci
 npm start
 ```
@@ -37,7 +37,7 @@ Trio 根据需求推荐并行开发流程。你可以在画布上拖线分配前
 
 ## 开发与验证
 
-在 `public/` 下执行：
+在仓库根目录执行以下命令。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -47,4 +47,4 @@ Trio 根据需求推荐并行开发流程。你可以在画布上拖线分配前
 | `npm run build` | 构建前端、Electron 主进程和预加载脚本 |
 | `npm run build:exe` | 在 Windows 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |
 
-界面位于 [`public/src/`](./public/src/)，工作流引擎和模型驱动位于 [`public/electron/core/`](./public/electron/core/)。[构建脚本](./public/scripts/)和[桥接资源](./public/resources/)随源码提供。
+界面位于 [`src/`](./src/)，工作流引擎和模型驱动位于 [`electron/core/`](./electron/core/)。[构建脚本](./scripts/)和[桥接资源](./resources/)随源码提供。

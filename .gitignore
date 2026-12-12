@@ -1,3 +1,8 @@
+/node_modules/
+/dist/
+/dist-electron/
+/release/
+*.lnk
 conversation-notes.md
 .env
 .env.*
