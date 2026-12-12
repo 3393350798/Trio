@@ -4,9 +4,9 @@
 
 Trio 是一款可视化 AI 编程工具。你可以在画布上连接规划、编码、复核和验证节点，为每一步选择云端或本地模型。
 
-[![Trio 工作流演示封面，打开 44 秒宣传片](./public/Trio-cover.png)](https://raw.githubusercontent.com/3393350798/Trio/main/public/Trio.mp4)
+[![Trio 工作流演示封面，下载 44 秒宣传片](./public/Trio-cover.png)](https://raw.githubusercontent.com/3393350798/Trio/main/public/Trio.mp4)
 
-[打开宣传片](https://raw.githubusercontent.com/3393350798/Trio/main/public/Trio.mp4) · [查看原始文件](./public/Trio.mp4) · 44 秒 · 1080p · 22.6 MB
+[下载宣传片](https://raw.githubusercontent.com/3393350798/Trio/main/public/Trio.mp4) · [查看原始文件](./public/Trio.mp4) · 44 秒 · 1080p · 22.6 MB
 
 ## 从一句需求到一次复测
 
