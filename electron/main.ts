@@ -52,8 +52,6 @@ function ensureWindowsCliPaths(): void {
   }
 }
 
-ensureWindowsCliPaths();
-
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
@@ -90,6 +88,7 @@ function applyRuntimeSettings(config: AppPersistedConfig): string | undefined {
 let cleanupIpc: (() => void) | null = null;
 
 function showMainWindow(): void {
+  if (isQuitting || !db) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) {
       mainWindow.restore();
@@ -236,7 +235,15 @@ function cleanupAndExit(code: number): void {
   app.exit(code);
 }
 
-app.whenReady().then(() => {
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showMainWindow);
+  void app.whenReady().then(startApplication);
+}
+
+function startApplication(): void {
+  ensureWindowsCliPaths();
   const dataRoot = smokeTempDir ?? path.join(app.getPath('userData'), 'ai-coding-control-plane');
 
   const dbPath = path.join(dataRoot, 'hub-state.sqlite');
@@ -291,7 +298,7 @@ app.whenReady().then(() => {
     createSystemTray();
   }
 
-  mainWindow = createMainWindow();
+  mainWindow ??= createMainWindow();
 
   if (isSmokeTest) {
     const smokeTimeout = setTimeout(() => {
@@ -365,12 +372,8 @@ app.whenReady().then(() => {
     });
   }
 
-  app.on('activate', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      mainWindow = createMainWindow();
-    }
-  });
-});
+  app.on('activate', showMainWindow);
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
