@@ -1,0 +1,414 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { BrowserWindow, Menu, Tray, app, globalShortcut } from 'electron';
+import { HubDatabase, type AppPersistedConfig } from './core/db.ts';
+import { GitWorktreeManager } from './core/gitWorktree.ts';
+import { mcpManager } from './core/mcpManager.ts';
+import { ControlPlaneOrchestrator } from './core/orchestrator.ts';
+import { QqInboundRemoteController } from './core/qqInboundPoller.ts';
+import { SopScheduler } from './core/sopScheduler.ts';
+import { registerIpcHandlers } from './ipc.ts';
+import { workflowSmokeScript } from './workflowSmoke.ts';
+import { APP_USER_MODEL_ID, createAppIcon, DesktopToastManager } from './desktopToast.ts';
+
+const isSmokeTest = process.env.AI_HUB_SMOKE_TEST === '1';
+const smokeTempDir = isSmokeTest ? fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub-smoke-')) : null;
+// Electron derives userData from productName. Continue opening the existing desktop profile.
+app.setPath('userData', smokeTempDir ?? path.join(app.getPath('appData'), 'AI 研发中台'));
+if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
+
+function ensureWindowsCliPaths(): void {
+  if (process.platform !== 'win32') return;
+  const appData = process.env.APPDATA || '';
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const userProfile = process.env.USERPROFILE || os.homedir();
+  const candidates = [
+    appData ? path.join(appData, 'npm') : '',
+    'C:\\Program Files\\Git\\cmd',
+    'C:\\Program Files\\Git\\bin',
+    localAppData ? path.join(localAppData, 'Programs', 'Git', 'cmd') : '',
+    userProfile ? path.join(userProfile, '.local', 'bin') : '',
+  ].filter((p) => Boolean(p) && fs.existsSync(p));
+
+  const currentPath = process.env.PATH || process.env.Path || '';
+  const existing = new Set(
+    currentPath
+      .split(';')
+      .map((s) => s.trim().replace(/[\\/]+$/, '').toLowerCase())
+      .filter(Boolean),
+  );
+  const toAppend: string[] = [];
+  for (const dir of candidates) {
+    const norm = dir.replace(/[\\/]+$/, '').toLowerCase();
+    if (!existing.has(norm)) {
+      existing.add(norm);
+      toAppend.push(dir);
+    }
+  }
+  if (toAppend.length > 0) {
+    process.env.PATH = currentPath ? `${currentPath};${toAppend.join(';')}` : toAppend.join(';');
+  }
+}
+
+ensureWindowsCliPaths();
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+let db: HubDatabase | null = null;
+let scheduler: SopScheduler | null = null;
+let remoteController: QqInboundRemoteController | null = null;
+let desktopToastManager: DesktopToastManager | null = null;
+let wakeShortcut = '';
+
+function applyRuntimeSettings(config: AppPersistedConfig): string | undefined {
+  if (isSmokeTest) return;
+  remoteController?.configure();
+  const shortcut = config.globalWakeShortcut?.trim() ?? '';
+  if (shortcut === wakeShortcut) return;
+  if (!shortcut) {
+    if (wakeShortcut) globalShortcut.unregister(wakeShortcut);
+    wakeShortcut = '';
+    return;
+  }
+  try {
+    if (globalShortcut.register(shortcut, showMainWindow)) {
+      if (wakeShortcut) globalShortcut.unregister(wakeShortcut);
+      wakeShortcut = shortcut;
+      return;
+    }
+  } catch {
+    // Electron throws for invalid accelerator syntax.
+  }
+  const warning = '无法注册全局唤起快捷键 ' + shortcut + '（格式无效或已被占用）。'
+    + (wakeShortcut ? '当前仍使用 ' + wakeShortcut + '。' : '');
+  console.warn('[globalShortcut]', warning);
+  return warning;
+}
+let cleanupIpc: (() => void) | null = null;
+
+function showMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    mainWindow.show();
+    mainWindow.focus();
+  } else {
+    mainWindow = createMainWindow();
+  }
+}
+
+function createSystemTray(): void {
+  if (isSmokeTest || tray) return;
+  try {
+    tray = new Tray(createAppIcon(16));
+    tray.setToolTip('Trio · 三重奏');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: '打开 Trio',
+          click: () => showMainWindow(),
+        },
+        { type: 'separator' },
+        {
+          label: '退出 Trio',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ]),
+    );
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+    tray.on('balloon-click', () => desktopToastManager?.handleBalloonClick());
+  } catch {
+    tray = null;
+  }
+}
+
+function resolveBridgeScriptPath(): string {
+  const candidates = [
+    path.join(app.getAppPath(), 'resources', 'agy_bridge.py'),
+    path.join(__dirname, '..', 'resources', 'agy_bridge.py'),
+    path.join(process.resourcesPath || '', 'agy_bridge.py'),
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+function createMainWindow(): BrowserWindow {
+  const preloadPath = path.join(__dirname, 'preload.cjs');
+
+  const win = new BrowserWindow({
+    width: 1460,
+    height: 920,
+    minWidth: 1120,
+    minHeight: 720,
+    show: !isSmokeTest,
+    backgroundColor: '#0d0d0f',
+    title: 'Trio · 三重奏 — Claude · Gemini · GPT 协同研发与三方共审',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#0d0d0f',
+      symbolColor: '#a1a1aa',
+      height: 38,
+    },
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  win.on('close', (e) => {
+    if (!isQuitting && !isSmokeTest && db?.getConfig().minimizeToTray !== false) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+
+  win.on('closed', () => {
+    mainWindow = null;
+    if (!isQuitting && process.platform !== 'darwin') app.quit();
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  win.on('page-title-updated', (event) => event.preventDefault());
+
+  if (devUrl && !isSmokeTest) {
+    void win.loadURL(devUrl);
+  } else {
+    const indexHtml = path.join(__dirname, '..', 'dist', 'index.html');
+    void win.loadFile(indexHtml);
+  }
+
+  return win;
+}
+
+function cleanupAndExit(code: number): void {
+  isQuitting = true;
+  desktopToastManager?.destroy();
+  desktopToastManager = null;
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {
+    // ignore
+  }
+  try {
+    scheduler?.stop();
+    scheduler = null;
+  } catch {
+    // ignore
+  }
+  try {
+    cleanupIpc?.();
+    cleanupIpc = null;
+  } catch {
+    // ignore
+  }
+  try {
+    mcpManager.closeAll();
+  } catch {
+    // ignore
+  }
+  try {
+    db?.close();
+    db = null;
+  } catch {
+    // ignore
+  }
+  if (smokeTempDir && fs.existsSync(smokeTempDir)) {
+    try {
+      fs.rmSync(smokeTempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+  app.exit(code);
+}
+
+app.whenReady().then(() => {
+  const dataRoot = smokeTempDir ?? path.join(app.getPath('userData'), 'ai-coding-control-plane');
+
+  const dbPath = path.join(dataRoot, 'hub-state.sqlite');
+  const worktreesDir = path.join(dataRoot, 'worktrees');
+
+  db = new HubDatabase(dbPath);
+  const gitMgr = new GitWorktreeManager(worktreesDir);
+  const orchestrator = new ControlPlaneOrchestrator({
+    db,
+    gitMgr,
+    agyBridgeScriptPath: resolveBridgeScriptPath(),
+  });
+  orchestrator.recoverInterruptedRunsOnStartup();
+
+  const getConfig = () => db!.getConfig();
+  remoteController = new QqInboundRemoteController({ orchestrator, getConfig, isSmokeTest });
+  applyRuntimeSettings(getConfig());
+  desktopToastManager = new DesktopToastManager({
+    isSmokeTest,
+    dataRoot,
+    getTray: () => tray,
+    onToastClick: (payload) => {
+      showMainWindow();
+      const contents = mainWindow?.webContents;
+      if (!contents || contents.isDestroyed()) return;
+      const send = () => {
+        if (!contents.isDestroyed()) contents.send('hub:toast-clicked', payload);
+      };
+      if (contents.isLoadingMainFrame()) contents.once('did-finish-load', send);
+      else send();
+    },
+  });
+
+  cleanupIpc = registerIpcHandlers({
+    db,
+    orchestrator,
+    getWindow: () => mainWindow,
+    remoteController,
+    desktopToastManager,
+    onConfigChanged: applyRuntimeSettings,
+    isSmokeTest,
+  });
+
+  if (!isSmokeTest) {
+    scheduler = new SopScheduler({ db, orchestrator });
+    scheduler.start();
+    createSystemTray();
+  }
+
+  mainWindow = createMainWindow();
+
+  if (isSmokeTest) {
+    const smokeTimeout = setTimeout(() => {
+      console.error('[SMOKE_TEST] FAIL: timed out waiting for renderer workflow verification');
+      cleanupAndExit(1);
+    }, 90_000);
+
+    mainWindow.webContents.on('did-fail-load', (_e, code, desc) => {
+      clearTimeout(smokeTimeout);
+      console.error(`[SMOKE_TEST] FAIL: did-fail-load (${code}) ${desc}`);
+      cleanupAndExit(1);
+    });
+
+    mainWindow.webContents.on('render-process-gone', (_e, details) => {
+      clearTimeout(smokeTimeout);
+      console.error(`[SMOKE_TEST] FAIL: render-process-gone (${details.reason})`);
+      cleanupAndExit(1);
+    });
+
+    const consoleErrors: string[] = [];
+    mainWindow.webContents.on('console-message', (_e, level, message) => {
+      if (level >= 3) {
+        consoleErrors.push(message);
+      }
+    });
+
+    mainWindow.webContents.on('did-finish-load', async () => {
+      try {
+        // Wait for React to finish IPC bootstrap and mount full UI (up to 8s)
+        let info = { hasBridge: false, rootTextLen: 0, title: '', hasTelemetry: false, hasRunActions: false };
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 400));
+          info = (await mainWindow?.webContents.executeJavaScript(`(() => {
+            const root = document.getElementById('root');
+            return {
+              hasBridge: typeof window.aiHub === 'object' && typeof window.aiHub.getBootstrap === 'function',
+              rootTextLen: root ? root.innerText.trim().length : 0,
+              title: document.title,
+              hasTelemetry: !!root?.querySelector('[aria-label="查看 Token 用量与阶段耗时"]'),
+              hasRunActions: ['execRemoteCommand', 'discardRunFile', 'openSandbox', 'probeQqInbound', 'relaunchQqAccessible',
+                'sendRunMessage', 'updateQueuedMessage', 'removeQueuedMessage', 'steerQueuedMessage', 'testDesktopToast', 'onToastClicked']
+                .every((action) => typeof window.aiHub?.[action] === 'function')
+            };
+          })()`)) as typeof info;
+          if (info.hasBridge && info.rootTextLen > 120 && info.hasTelemetry && info.hasRunActions) break;
+        }
+
+        const remoteStatusOk = info.hasRunActions && await mainWindow?.webContents.executeJavaScript(
+          'window.aiHub.execRemoteCommand("/status").then((reply) => reply.ok && reply.handled)',
+        );
+        const desktopToastOk = info.hasRunActions && await mainWindow?.webContents.executeJavaScript(
+          'window.aiHub.testDesktopToast().then(({ ok, payload }) => ok && payload.kind === "success" && !!payload.id && payload.title === "系统通知连通性测试")',
+        ) && BrowserWindow.getAllWindows().length === 1;
+        const workflow = await mainWindow?.webContents.executeJavaScript(workflowSmokeScript());
+        clearTimeout(smokeTimeout);
+        if (info.title !== 'Trio · 三重奏' || !info.hasBridge || info.rootTextLen <= 120 || !info.hasTelemetry
+          || !remoteStatusOk || !desktopToastOk || !workflow || consoleErrors.length > 0) {
+          console.error('[SMOKE_TEST] FAIL: renderer check failed', { info, remoteStatusOk, desktopToastOk, workflow, consoleErrors });
+          cleanupAndExit(1);
+          return;
+        }
+        console.log(
+          `[SMOKE_TEST] PASS: Electron loaded "${info.title}" (preload=${info.hasBridge}, renderedChars=${info.rootTextLen}, consoleErrors=0, workflowNodes=${workflow.nodes}, workflowEdges=${workflow.edges}, workflowShare=${workflow.share}, workflowSplit=${workflow.split}, workflowQqMock=${workflow.qqFile}, settingsTabs=${workflow.settingsTabs}, nodeEditor=${workflow.nodeEditor}, nodeDrag=${workflow.drag}, tierCatalog=${workflow.tierCatalog}, customNodeShare=${workflow.customNodeShare}, canvasNavigation=${workflow.canvasNavigation}, dialogueGraphRun=${workflow.dialogueRun})`,
+        );
+        cleanupAndExit(0);
+      } catch (err) {
+        clearTimeout(smokeTimeout);
+        console.error('[SMOKE_TEST] FAIL:', err);
+        cleanupAndExit(1);
+      }
+    });
+  }
+
+  app.on('activate', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      mainWindow = createMainWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('will-quit', () => {
+  if (!isSmokeTest) globalShortcut.unregisterAll();
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  desktopToastManager?.destroy();
+  desktopToastManager = null;
+  remoteController?.stop();
+  remoteController = null;
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {
+    // ignore
+  }
+  try {
+    scheduler?.stop();
+    scheduler = null;
+  } catch {
+    // ignore
+  }
+  try {
+    cleanupIpc?.();
+    cleanupIpc = null;
+  } catch {
+    // ignore
+  }
+  try {
+    mcpManager.closeAll();
+  } catch {
+    // ignore
+  }
+  try {
+    db?.close();
+    db = null;
+  } catch {
+    // ignore
+  }
+});

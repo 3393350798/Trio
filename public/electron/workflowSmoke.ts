@@ -1,0 +1,323 @@
+import { BUILTIN_WORKFLOW_TEMPLATES } from './core/workflowGraph.ts';
+
+/** Runs inside the packaged renderer with the real preload and an isolated smoke-test profile. */
+export function workflowSmokeScript(): string {
+  return `(async () => {
+    const check = (condition, description) => {
+      if (!condition) throw new Error('Workflow UI: ' + description);
+    };
+    const wait = async (test, description, attempts = 50) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const result = await test();
+        if (result) return result;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      throw new Error('Workflow UI: ' + description);
+    };
+    const click = (selector, container = document) => {
+      const button = container?.querySelector(selector);
+      check(button && !button.disabled, 'missing or disabled ' + selector);
+      button.click();
+    };
+    const clickText = (text, container) => {
+      const button = [...(container?.querySelectorAll('button') ?? [])].find((item) => item.textContent.trim() === text);
+      check(button && !button.disabled, 'missing or disabled ' + text);
+      button.click();
+    };
+    const writeText = (field, value) => {
+      check(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement, 'missing text field');
+      const prototype = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const config = async () => (await window.aiHub.getConfig()).config;
+    const graph = ${JSON.stringify(BUILTIN_WORKFLOW_TEMPLATES[0])};
+    const alternate = ${JSON.stringify(BUILTIN_WORKFLOW_TEMPLATES.find((g) => g.id === 'tier1_1'))};
+    const settings = () => document.querySelector('[role="dialog"][aria-label="Trio 设置"]');
+    const canvas = () => document.querySelector('[data-workflow-canvas]');
+    const composerMenu = () => document.querySelector('[data-workflow-switch-menu]');
+    check(!document.querySelector('[data-titlebar-workflow-trigger], [data-workspace-view]'), 'titlebar view controls remain');
+    const countNodes = () => canvas()?.querySelectorAll('[data-workflow-node]').length ?? 0;
+    const editor = () => canvas()?.querySelector('.wf-editor-drawer');
+    const switchMenu = () => canvas()?.querySelector('[data-node-switch-menu]');
+
+    click('button[title="Trio 设置"]');
+    await wait(settings, 'settings did not open');
+    const tabIds = [...settings().querySelectorAll('[data-settings-tab]')].map((tab) => tab.dataset.settingsTab);
+    check(tabIds.join(',') === 'channels,qq_push,mcp,models_system', 'unexpected settings tabs');
+    check(![...settings().querySelectorAll('button')].some((item) => item.textContent.trim() === '模型与门禁') &&
+      !settings().innerText.includes('7 节点模型编排矩阵'), 'legacy settings present');
+    check(settings().querySelector('[data-settings-tab="channels"][aria-pressed="true"]') &&
+      settings().innerText.includes('本地 CLI / SDK 路径'), 'channels tab is not the default');
+    click('[data-settings-tab="qq_push"]', settings());
+    await wait(() => settings()?.innerText.includes('启用任务通知与 QQ「我的手机」推送'), 'QQ settings did not render');
+    click('[data-settings-tab="mcp"]', settings());
+    await wait(() => settings()?.innerText.includes('已配置 MCP Servers'), 'MCP settings did not render');
+    click('[data-settings-tab="models_system"]', settings());
+    const guardrails = await wait(() => settings()?.querySelector('[aria-label="全局运行安全护栏"]'), 'system guardrails did not render');
+    const failover = [...guardrails.querySelectorAll('label')]
+      .find((label) => label.textContent.includes('CLI/API 故障自动转移'))?.querySelector('input');
+    check(failover?.checked, 'default failover checkbox missing');
+    failover.click();
+    await wait(async () => (await config()).defaultSwitches.enableAutoFailover === false, 'guardrail was not saved');
+    const local = settings().querySelector('[data-local-settings]');
+    check(local, 'local model settings missing');
+    clickText('LM Studio', local);
+    await wait(() => local.querySelector('[aria-label="本地服务地址"]').value.endsWith(':1234/v1'), 'local provider not selected');
+    writeText(local.querySelector('[aria-label="本地模型 ID"]'), 'smoke-local:7b');
+    await wait(() => [...local.querySelectorAll('button')].find(item => item.textContent === '添加模型' && !item.disabled), 'local add disabled');
+    clickText('添加模型', local);
+    await wait(() => settings().innerText.includes('本地 · smoke-local:7b'), 'local spec missing');
+    clickText('保存并刷新环境', settings());
+    await wait(() => !settings(), 'settings did not close', 500);
+    const localId = (await config()).customModels.find(model => model.vendor === 'local')?.id;
+    check(localId?.startsWith('local:'), 'local model was not saved');
+
+    const taskField = () => document.querySelector('textarea[aria-label="任务指令"]');
+    writeText(taskField(), '修改按钮颜色');
+    await wait(() => document.querySelector('[data-route-preview]')?.textContent.includes('单模型'), 'simple task not routed');
+    writeText(taskField(), '重构支付权限');
+    await wait(() => document.querySelector('[data-route-preview]')?.textContent.includes('三方全审'), 'high-risk task not routed');
+    click('[data-composer-workflow-trigger]');
+    await wait(composerMenu, 'route menu missing');
+    click('[data-workflow-library]', composerMenu());
+    const library = await wait(() => document.querySelector('[data-workflow-catalog]'), 'library did not open');
+    check(library.querySelectorAll('[data-library-entry]').length === 6, 'scenario list incomplete');
+    writeText(library.querySelector('input'), '论文');
+    await wait(() => library.querySelectorAll('[data-library-entry]').length === 1 && library.querySelector('[data-library-entry="reproduce"]'), 'workflow search failed');
+    click('button[aria-label="关闭"]', library);
+    await wait(() => !document.querySelector('[data-workflow-catalog]'), 'library did not close');
+
+    click('[data-composer-workflow-trigger]');
+    await wait(composerMenu, 'composer menu did not open');
+    check(!canvas(), 'composer click opened the editor');
+    clickText('零配额演练', composerMenu());
+    await wait(async () => {
+      const saved = await config();
+      return saved.workflowRouting === 'auto' && !saved.activeWorkflowGraph &&
+        Object.values(saved.defaultRoleBindings).every((binding) => binding.channel === 'dry_run_sim');
+    }, 'automatic channel switch persisted a draft');
+    click('[data-composer-workflow-trigger]');
+    await wait(() => !composerMenu(), 'menu did not close before pinning');
+    clickText('固定当前流程', document.querySelector('[data-route-preview]'));
+    await wait(async () => (await config()).workflowRouting === 'manual' && !document.querySelector('[data-route-preview]'), 'pinning did not disable routing');
+    click('[data-composer-workflow-trigger]');
+    await wait(composerMenu, 'manual composer menu missing');
+    clickText('零配额演练', composerMenu());
+    await wait(async () => {
+      const saved = await config();
+      const active = saved.activeWorkflowGraph;
+      return active?.id === graph.id && active.nodes.every((node) =>
+        node.kind === 'delivery_output' ? node.config.finalAuditorChannel === 'dry_run_sim' :
+          !Object.hasOwn(node.config, 'modelSpecId') || node.config.channel === 'dry_run_sim') &&
+        Object.values(saved.defaultRoleBindings).every((binding) => binding.channel === 'dry_run_sim');
+    }, 'batch channel switch was not applied to graph and default bindings');
+    const hover = (selector) => {
+      const target = document.querySelector(selector);
+      check(target, 'missing hover target ' + selector);
+      target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    };
+    const currentTier = () => composerMenu()?.querySelector('[data-tier-group][aria-current="true"]')?.dataset.tierGroup;
+    let expectedTier = 'tier3';
+    for (const [tier, partner, id] of [
+      ['tier1', null, 'tier1_1'], ['tier2', 'astra', 'tier2_astra_3'], ['tier2', 'fable', 'tier2_fable_2'], ['tier3', null, graph.id],
+    ]) {
+      hover('[data-tier-group="' + tier + '"]');
+      const fly = await wait(() => document.querySelector('[data-tier-flyout="' + tier + '"]'), 'tier menu did not open');
+      check(currentTier() === expectedTier, 'hover changed the active workflow tier');
+      if (partner) hover('[data-tier2-partner="' + partner + '"]');
+      await wait(() => fly.querySelector('[data-workflow-template="' + id + '"]'), 'partner branches missing');
+      check(fly.querySelectorAll('[data-workflow-template]').length === 3, 'expected all three execution branches');
+      click('[data-workflow-template="' + id + '"]', fly);
+      await wait(async () => !composerMenu() && (await config()).activeWorkflowGraph?.id === id, 'tier selection did not persist');
+      check(!canvas(), 'template switch opened the editor');
+      click('[data-composer-workflow-trigger]');
+      await wait(composerMenu, 'composer menu did not reopen');
+      expectedTier = tier;
+      check(currentTier() === expectedTier, 'selected workflow tier was not marked current');
+    }
+    click('[data-open-workflow-editor]', composerMenu());
+    await wait(() => countNodes() === graph.nodes.length, 'explicit canvas entry did not render nodes');
+    const nodes = countNodes();
+    const edges = canvas().querySelectorAll('svg [data-workflow-edge]').length;
+    check(edges === graph.edges.length && !canvas().querySelector('.wf-parameters, .wf-editor-drawer'), 'canvas did not start compact');
+
+    const planner = () => canvas().querySelector('[data-workflow-node="planner"]');
+    const point = planner().querySelector('.wf-node-header').getBoundingClientRect();
+    const pointer = (target, type, dx = 0, dy = 0) =>
+      target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 45, button: 0,
+        clientX: point.left + 20 + dx, clientY: point.top + 12 + dy }));
+    pointer(planner(), 'pointerdown');
+    pointer(canvas(), 'pointerup', 2, 1);
+    await wait(switchMenu, 'node click did not open the switch menu');
+    check(!editor(), 'node click opened the parameter drawer');
+    click('[data-node-model="' + localId + '"]', switchMenu());
+    await wait(() => planner().querySelector('.wf-node-summary').textContent.includes('本机推理'), 'local node binding missing');
+    check(!switchMenu().innerText.includes('CLI/SDK'), 'local model exposed CLI channel');
+    const otherModel = switchMenu().querySelector('[data-node-model][aria-pressed="false"]');
+    check(otherModel, 'quick model list did not render');
+    const modelName = otherModel.textContent.trim();
+    otherModel.click();
+    await wait(() => planner().querySelector('.wf-node-summary').textContent.includes(modelName), 'quick model switch did not update the node');
+    clickText('API', switchMenu());
+    await wait(() => planner().querySelector('.wf-node-summary').textContent.includes('API'), 'quick channel switch did not update the node');
+    clickText('max', switchMenu());
+    await wait(() => planner().querySelector('.wf-node-summary').textContent.includes('max'), 'quick thinking switch did not update the node');
+    click('[data-open-node-editor]', switchMenu());
+    await wait(() => editor()?.querySelector('.wf-parameters'), 'explicit node editor did not open');
+    click('[data-close-node-editor]', editor());
+    await wait(() => !editor(), 'the node editor did not close');
+    const beforeDrag = planner().style.left;
+    pointer(planner(), 'pointerdown');
+    pointer(canvas(), 'pointermove', 30, 18);
+    pointer(canvas(), 'pointerup', 30, 18);
+    await wait(() => planner().style.left !== beforeDrag, 'node drag did not move the card');
+    check(!switchMenu() && !editor(), 'node drag opened the switch menu or editor');
+
+    click('[data-canvas-design-trigger]', canvas());
+    await wait(() => canvas()?.querySelector('[data-canvas-design-menu]'), 'design menu did not open');
+    click('[data-design-edit-node]', canvas());
+    await wait(() => editor()?.querySelector('.wf-parameters'), 'design menu editor did not open');
+    click('[data-close-node-editor]', editor());
+    await wait(() => !editor(), 'design menu editor did not close');
+    click('[data-canvas-design-trigger]', canvas());
+    await wait(() => canvas()?.querySelector('[data-canvas-design-menu]'), 'design menu did not reopen');
+    click('[data-design-add-node]', canvas());
+    await wait(() => canvas()?.querySelector('.wf-palette button'), 'design menu palette did not open');
+    const headings = [...canvas().querySelectorAll('.wf-palette h3')].map((h) => h.textContent);
+    check(headings.join(',') === '任务,规划,执行,校验与审计,交付', 'unexpected or repeated palette categories: ' + headings);
+    click('.wf-palette button', canvas());
+    await wait(() => countNodes() === nodes + 1, 'design menu did not add a node');
+    click('[data-canvas-design-trigger]', canvas());
+    await wait(() => canvas()?.querySelector('[data-canvas-design-menu]'), 'design menu did not open after creation');
+    click('[data-design-delete-selection]', canvas());
+    await wait(() => countNodes() === nodes, 'design menu did not delete the selected node');
+
+    const design = async () => {
+      click('[data-canvas-design-trigger]', canvas());
+      return wait(() => canvas().querySelector('[data-canvas-design-menu]'), 'design menu missing');
+    };
+    click('[data-design-add-custom-node]', await design());
+    const role = await wait(() => editor()?.querySelector('[data-node-execution-role]'), 'custom workbench missing');
+    const portLabels = [...editor().querySelectorAll('[data-node-custom-input]')].map((input) => input.labels[0].textContent.trim());
+    check(portLabels.join(',') === '任务,方案,指令,工作区,校验日志,审计结论,工具', 'incorrect dynamic input labels');
+    const customCard = () => canvas().querySelector('[data-workflow-node="custom_agent"]');
+    role.value = 'tool';
+    role.dispatchEvent(new Event('change', { bubbles: true }));
+    await wait(() => editor()?.innerText.includes('按需工具节点由上游通过工具端口触发，无需输入端口'), 'tool role hint missing');
+    check(!editor().querySelector('.wf-input-grid') && !customCard().querySelector('[data-wf-input]'), 'tool role exposed inputs');
+    role.value = 'reviewer';
+    role.dispatchEvent(new Event('change', { bubbles: true }));
+    await wait(() => customCard()?.querySelector('[data-wf-input="workspace"]'), 'reviewer sockets missing');
+    click('[data-node-custom-input="task"]', editor());
+    await wait(() => customCard()?.querySelector('[data-wf-input="task"]'), 'custom input did not appear');
+    const libraryTitle = '终审专属节点';
+    writeText([...editor().querySelectorAll('label')].find((label) => label.textContent === '节点名称').querySelector('input'), libraryTitle);
+    await wait(() => customCard().innerText.includes(libraryTitle), 'custom node name was not updated');
+    click('[data-save-custom-node]', editor());
+    const savedNode = await wait(async () => (await config()).savedCustomNodes?.find((n) =>
+      n.config.executionRole === 'reviewer' && n.config.customInputs?.includes('task')), 'node library was not saved');
+    click('[data-share-single-node]', editor());
+    await wait(() => document.querySelector('.wf-modal')?.innerText.includes('TRIONODE1'), 'node share dialog missing');
+    const single = await window.aiHub.exportWorkflowNode(savedNode);
+    check(single.shareCode.startsWith('TRIONODE1:') && (await window.aiHub.importWorkflowNode({ raw: single.json })).node?.id === savedNode.id,
+      'node share codec failed');
+    const nodeQq = await window.aiHub.pushWorkflowNodeToQq(savedNode);
+    check(nodeQq.ok && nodeQq.details === 'mock_captured' && nodeQq.sentFiles[0].endsWith('.trio-node.json'), 'node QQ attachment failed');
+    click('button[title="关闭"]', document.querySelector('.wf-modal'));
+    click('[data-close-node-editor]', editor());
+    click('[data-design-add-node]', await design());
+    const search = await wait(() => canvas().querySelector('.wf-palette input'), 'palette search missing');
+    writeText(search, ' ' + libraryTitle + ' ');
+    const palette = search.closest('.wf-palette');
+    await wait(() => palette.querySelector('.wf-library-item') && !palette.innerText.includes('架构规划节点'), 'library-only search failed');
+    check(!palette.innerText.includes('没有匹配的节点'), 'empty state visible alongside matching library item');
+    writeText(search, '没有这种节点-v999');
+    await wait(() => palette.innerText.includes('没有匹配的节点') && !palette.querySelector('.wf-library-item'), 'missing empty state');
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await wait(() => !canvas().querySelector('.wf-palette'), 'palette did not close');
+    click('[data-design-import-node]', await design());
+    writeText(await wait(() => document.querySelector('.wf-modal textarea'), 'node import dialog missing'), single.shareCode);
+    await wait(() => document.querySelector('.wf-modal .wf-primary:not(:disabled)'), 'node paste disabled');
+    click('.wf-modal .wf-primary');
+    await wait(() => !document.querySelector('.wf-modal') && countNodes() === nodes + 2, 'node import did not append');
+    click('[data-canvas-toggle-split]', canvas());
+    await wait(() => document.querySelector('[data-composer-workflow-trigger]') && countNodes() === nodes + 2, 'split view missing');
+    click('[data-canvas-toggle-split]', canvas());
+    await wait(() => !document.querySelector('[data-composer-workflow-trigger]') && canvas(), 'full canvas missing');
+    for (const raw of [single.json, single.shareCode]) {
+      const count = countNodes();
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([raw], 'renamed.json', { type: 'application/json' }));
+      canvas().dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      await wait(() => countNodes() === count + 1, 'renamed node drop did not append exactly one node');
+      check([...canvas().querySelectorAll('[data-workflow-node]')].at(-1).innerText.includes(libraryTitle), 'dropped node contents changed');
+    }
+    click('button[title="保存工作流"]', canvas());
+    await wait(async () => {
+      const saved = await config();
+      return saved.savedWorkflowGraphs.some((g) => g.id === saved.activeWorkflowGraph?.id);
+    }, 'custom workflow was not saved');
+    const bundle = await window.aiHub.exportWorkflowPackage(graph);
+    const code = await window.aiHub.importWorkflowPackage({ raw: bundle.shareCode });
+    const json = await window.aiHub.importWorkflowPackage({ raw: bundle.json });
+    const qq = await window.aiHub.pushWorkflowToQq(graph);
+    const share = bundle.shareCode.startsWith('TRIO1:') && code.graph?.id === graph.id
+      && json.graph?.nodes.length === nodes && json.graph?.edges.length === edges;
+    const qqFile = qq.ok && qq.details === 'mock_captured' && qq.sentFiles[0]?.endsWith('.trio.json');
+    check(share && qqFile, 'share package or QQ mock did not round trip');
+
+    click('[data-canvas-back]', canvas());
+    await wait(() => !canvas(), 'dialogue view did not close the canvas');
+    click('[data-composer-workflow-trigger]');
+    await wait(composerMenu, 'composer menu did not reopen');
+    check(currentTier() === 'custom', 'saved custom workflow tier was not marked current');
+    clickText('一键导出分享...', composerMenu());
+    const shareDialog = await wait(() => document.querySelector('.wf-modal'), 'global share dialog did not open');
+    check(!canvas() && getComputedStyle(shareDialog.parentElement).position === 'fixed', 'share is not a global overlay');
+    click('button[title="关闭"]', shareDialog);
+    click('[data-composer-workflow-trigger]');
+    clickText('导入工作流...', await wait(composerMenu, 'composer menu did not reopen'));
+    const importDialog = await wait(() => document.querySelector('.wf-modal textarea'), 'global import dialog did not open');
+    const alternateBundle = await window.aiHub.exportWorkflowPackage(alternate);
+    writeText(importDialog, alternateBundle.shareCode);
+    await wait(() => [...document.querySelectorAll('.wf-modal button')].some((item) =>
+      item.textContent.trim() === '导入粘贴内容' && !item.disabled), 'paste import is disabled');
+    clickText('导入粘贴内容', document.querySelector('.wf-modal'));
+    const imported = await wait(async () => {
+      const active = (await config()).activeWorkflowGraph;
+      return active?.name === alternate.name && active.id !== alternate.id && active;
+    }, 'imported graph was not activated');
+    check(!canvas(), 'import switched away from the dialogue view');
+
+    const instruction = '烟雾验收：从对话启动已选节点工作流';
+    writeText(document.querySelector('textarea[aria-label="任务指令"]'), instruction);
+    await wait(() => document.querySelector('[data-launch-draft-workflow]:not(:disabled)'), 'dialogue launch disabled');
+    const launched = await new Promise((resolve, reject) => {
+      let lastStatus = 'awaiting creation';
+      const stop = window.aiHub.onRunUpdated((run) => {
+        if (run.instruction !== instruction) return;
+        lastStatus = run.status + ' · ' + run.statusMessage;
+        if (run.status === 'ready_to_merge' || run.status === 'completed_merged') {
+          clearTimeout(timer); stop(); resolve(run);
+        } else if (['failed', 'waiting_plan_approval', 'waiting_human_arbitration', 'paused'].includes(run.status)) {
+          clearTimeout(timer); stop(); reject(new Error('Dialogue graph stopped: ' + lastStatus));
+        }
+      });
+      const timer = setTimeout(() => {
+        stop(); reject(new Error('Dialogue graph timed out: ' + lastStatus));
+      }, 60000);
+      click('[data-launch-draft-workflow]');
+    });
+    check(launched.executionMode === 'workflow_graph' && launched.workflowGraph?.id === imported.id &&
+      launched.nodeStates?.neon?.status === 'passed' && launched.status === 'ready_to_merge', 'dialogue did not run the selected graph');
+    await wait(() => document.querySelector('[data-thread-workflow-trigger]'), 'timeline workflow badge missing');
+    click('[data-thread-workflow-trigger]');
+    await wait(() => countNodes() === alternate.nodes.length, 'timeline badge did not open the monitor');
+    click('[data-workflow-node="coder"]', canvas());
+    await wait(() => canvas()?.querySelector('.wf-details'), 'readonly node did not show runtime details');
+    check(!editor() && !switchMenu(), 'readonly node opened an editing control');
+
+    return { tierCatalog: true, customNodeShare: true, canvasNavigation: true, settingsTabs: tabIds.length, nodes, edges, share, split: true, qqFile, drag: true, nodeEditor: true, dialogueRun: true };
+  })()`;
+}

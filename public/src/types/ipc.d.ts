@@ -1,0 +1,259 @@
+import type {
+  ArchitecturePlan,
+  AutomationSwitches,
+  ChannelMode,
+  CliDriverKind,
+  DesktopToastPayload,
+  DualCrossReviewResult,
+  ExecutionStyle,
+  FinalAuditReport,
+  FindingSeverity,
+  FollowUpEntry,
+  GlobalCredentials,
+  ImageAttachment,
+  McpServerConfig,
+  MidRunSendMode,
+  ModelSpec,
+  NotificationSettings,
+  PlanAuditIteration,
+  PrBundleResult,
+  QueuedUserMessage,
+  RepoMemoryRule,
+  ReviewFinding,
+  RoleBinding,
+  RoleSlotId,
+  RoundExecutionRecord,
+  RoundSpec,
+  RunStatus,
+  RunUsageMetrics,
+  SandboxOpenMode,
+  SessionStageConfig,
+  SingleReviewerReport,
+  SopEvolutionStage,
+  SopPhaseStep,
+  SopPlaybook,
+  SopScheduleConfig,
+  SopSlotDef,
+  SopTraceRecord,
+  StageCheckpoint,
+  StagePresetId,
+  TaskRun,
+  TelemetryEvent,
+  ThinkingLevel,
+  WorkflowTopology,
+} from '../../electron/core/types';
+import type { AppPersistedConfig } from '../../electron/core/db';
+import type { McpServerStatus, McpToolInfo } from '../../electron/core/mcpManager';
+import type { QqInboundProbeResult, QqInboundSnapshot, QqRelaunchResult, RemoteCommandResult } from '../../electron/core/qqInboundPoller';
+import type { QqSendResult } from '../../electron/core/qqBridge';
+import type { CliToolStatus } from '../../electron/ipc';
+import type { WorkflowGraph, WorkflowNode, WorkflowShareMeta } from '../../electron/core/workflowGraph';
+
+export type {
+  AppPersistedConfig,
+  ArchitecturePlan,
+  AutomationSwitches,
+  ChannelMode,
+  CliDriverKind,
+  CliToolStatus,
+  DesktopToastPayload,
+  DualCrossReviewResult,
+  ExecutionStyle,
+  FinalAuditReport,
+  FindingSeverity,
+  FollowUpEntry,
+  GlobalCredentials,
+  ImageAttachment,
+  McpServerConfig,
+  McpServerStatus,
+  McpToolInfo,
+  MidRunSendMode,
+  ModelSpec,
+  NotificationSettings,
+  PlanAuditIteration,
+  PrBundleResult,
+  QueuedUserMessage,
+  QqInboundProbeResult,
+  QqInboundSnapshot,
+  QqRelaunchResult,
+  QqSendResult,
+  RemoteCommandResult,
+  RepoMemoryRule,
+  ReviewFinding,
+  RoleBinding,
+  RoleSlotId,
+  RoundExecutionRecord,
+  RoundSpec,
+  RunStatus,
+  RunUsageMetrics,
+  SandboxOpenMode,
+  SessionStageConfig,
+  SingleReviewerReport,
+  SopEvolutionStage,
+  SopPhaseStep,
+  SopPlaybook,
+  SopScheduleConfig,
+  SopSlotDef,
+  SopTraceRecord,
+  StageCheckpoint,
+  StagePresetId,
+  TaskRun,
+  TelemetryEvent,
+  ThinkingLevel,
+  WorkflowTopology,
+};
+
+export interface RoleSlotMetaItem {
+  title: string;
+  schemeASubtitle: string;
+  schemeBSubtitle: string;
+  badgeColor: string;
+}
+
+export interface TopologyPresetMeta {
+  id: WorkflowTopology;
+  name: string;
+  shortTag: string;
+  description: string;
+}
+
+export interface BootstrapPayload {
+  config: AppPersistedConfig;
+  builtinModels: ModelSpec[];
+  allModels: ModelSpec[];
+  roleSlotMeta: Record<RoleSlotId, RoleSlotMetaItem>;
+  topologyPresets: Record<WorkflowTopology, TopologyPresetMeta>;
+  cliStatuses: CliToolStatus[];
+  runs: TaskRun[];
+  sops: SopPlaybook[];
+}
+
+export interface AiHubApi {
+  sendRunMessage: (
+    runId: string,
+    payload: { prompt: string; attachments?: ImageAttachment[]; pinnedFiles?: string[]; mode?: MidRunSendMode },
+  ) => Promise<TaskRun>;
+  updateQueuedMessage: (
+    runId: string, messageId: string, patch: { prompt?: string; direction?: 'up' | 'down' },
+  ) => Promise<TaskRun>;
+  removeQueuedMessage: (runId: string, messageId: string) => Promise<TaskRun>;
+  steerQueuedMessage: (runId: string, messageId: string) => Promise<TaskRun>;
+  testDesktopToast: () => Promise<{ ok: true; payload: DesktopToastPayload }>;
+  onToastClicked: (cb: (payload: DesktopToastPayload) => void) => () => void;
+  chooseRepo: () => Promise<string | null>;
+  probeClis: () => Promise<CliToolStatus[]>;
+  listLocalModels: (url: string, key?: string) => Promise<string[]>;
+  getBootstrap: () => Promise<BootstrapPayload>;
+  getConfig: () => Promise<{ config: AppPersistedConfig; allModels: ModelSpec[] }>;
+  saveConfig: (
+    partial: Partial<AppPersistedConfig>,
+  ) => Promise<{ config: AppPersistedConfig; allModels: ModelSpec[]; warning?: string }>;
+  exportWorkflowNode: (node: WorkflowNode, meta?: WorkflowShareMeta) =>
+    Promise<{ canceled?: boolean; filePath?: string; json: string; shareCode: string }>;
+  importWorkflowNode: (request?: { fromFile?: boolean; raw?: string }) =>
+    Promise<{ canceled?: boolean; node?: WorkflowNode; warnings?: string[] }>;
+  pushWorkflowNodeToQq: (node: WorkflowNode) => Promise<QqSendResult>;
+  exportWorkflowPackage: (graph: WorkflowGraph, meta?: WorkflowShareMeta) =>
+    Promise<{ canceled?: boolean; filePath?: string; json: string; shareCode: string }>;
+  importWorkflowPackage: (request?: { fromFile?: boolean; raw?: string }) =>
+    Promise<{ canceled?: boolean; graph?: WorkflowGraph; warnings?: string[] }>;
+  confirmWorkflowUntrustedShell: (graphId?: string, nodeId?: string) => Promise<AppPersistedConfig>;
+  pushWorkflowToQq: (graph: WorkflowGraph) => Promise<QqSendResult>;
+
+  listRuns: (limit?: number) => Promise<TaskRun[]>;
+  getRun: (runId: string) => Promise<TaskRun | null>;
+  deleteRun: (runId: string) => Promise<{ ok: boolean }>;
+  listEvents: (runId: string, limit?: number) => Promise<TelemetryEvent[]>;
+
+  createRun: (payload: {
+    instruction: string;
+    repoPath?: string;
+    topology: WorkflowTopology;
+    roleBindings: Record<RoleSlotId, RoleBinding>;
+    switches: AutomationSwitches;
+    stageConfig?: Partial<SessionStageConfig>;
+    explicitSopId?: string;
+    attachments?: ImageAttachment[];
+    pinnedFiles?: string[];
+    workflowGraph?: WorkflowGraph;
+  }) => Promise<TaskRun>;
+
+  updateRoleBinding: (
+    runId: string,
+    slotId: RoleSlotId,
+    patch: Partial<RoleBinding>,
+  ) => Promise<TaskRun>;
+
+  updateTopology: (runId: string, topology: WorkflowTopology) => Promise<TaskRun>;
+  updateSwitches: (runId: string, patch: Partial<AutomationSwitches>) => Promise<TaskRun>;
+  updateStageConfig: (runId: string, patch: Partial<SessionStageConfig>) => Promise<TaskRun>;
+  approvePlan: (
+    runId: string,
+    opts?: { replan?: boolean; feedback?: string },
+  ) => Promise<TaskRun>;
+  pauseRun: (runId: string) => Promise<TaskRun>;
+  resumeRun: (runId: string) => Promise<TaskRun>;
+  rerunCheckpoint: (runId: string, stageKey: string) => Promise<TaskRun>;
+  resolveArbitration: (
+    runId: string,
+    decision: 'force_pass_round' | 'retry_more_loops',
+    extraGuidance?: string,
+  ) => Promise<TaskRun>;
+  mergeRun: (runId: string) => Promise<TaskRun>;
+  discardRunFile: (runId: string, path: string) => Promise<{ ok: true; run: TaskRun }>;
+  openSandbox: (targetPath: string, mode: SandboxOpenMode) => Promise<{ ok: true }>;
+  execRemoteCommand: (text: string, pushReplyToQq?: boolean) => Promise<RemoteCommandResult>;
+  probeQqInbound: () => Promise<QqInboundProbeResult>;
+  relaunchQqAccessible: () => Promise<QqRelaunchResult>;
+  revertRun: (runId: string) => Promise<TaskRun>;
+  submitFollowUp: (
+    runId: string,
+    payload: {
+      prompt: string;
+      attachments?: ImageAttachment[];
+      pinnedFiles?: string[];
+    },
+  ) => Promise<TaskRun>;
+
+  listRepoFiles: (repoPath: string, query?: string, limit?: number) => Promise<string[]>;
+  getRepoMemory: (repoPath: string) => Promise<RepoMemoryRule[]>;
+  addRepoMemory: (
+    repoPath: string,
+    content: string,
+    source?: 'manual' | 'audit_promoted',
+  ) => Promise<RepoMemoryRule[]>;
+  removeRepoMemory: (repoPath: string, ruleId: string) => Promise<RepoMemoryRule[]>;
+
+  listSops: () => Promise<SopPlaybook[]>;
+  upsertSop: (sop: SopPlaybook) => Promise<SopPlaybook>;
+  deleteSop: (sopId: string) => Promise<{ ok: boolean }>;
+  promoteRunToSop: (runId: string) => Promise<{ sop: SopPlaybook; run: TaskRun }>;
+  authorizeSopSuggestion: (runId: string) => Promise<{ sop: SopPlaybook; run: TaskRun }>;
+  dismissSopSuggestion: (runId: string, ignoreForever?: boolean) => Promise<TaskRun>;
+  upgradeSopVersion: (runId: string, note?: string) => Promise<{ sop: SopPlaybook; run: TaskRun }>;
+  exportSopSkill: (sopId: string) => Promise<string>;
+  importSopSkill: (markdown: string) => Promise<SopPlaybook>;
+
+  cleanupWorktrees: () => Promise<{ removedCount: number; freedBytes: number }>;
+  sendQqPayload: (payload: {
+    message?: string;
+    filePaths?: string[];
+    targetName?: string;
+    title?: string;
+  }) => Promise<QqSendResult>;
+  testNotification: (overrideSettings?: Partial<NotificationSettings>) => Promise<QqSendResult>;
+  listMcpTools: () => Promise<{ tools: McpToolInfo[]; statuses: McpServerStatus[] }>;
+  exportPrBundle: (runId: string) => Promise<PrBundleResult>;
+
+  onRunUpdated: (cb: (run: TaskRun) => void) => () => void;
+  onTelemetry: (cb: (evt: TelemetryEvent) => void) => () => void;
+  onAttentionNeeded: (
+    cb: (payload: { runId: string; title: string; body: string }) => void,
+  ) => () => void;
+}
+
+declare global {
+  interface Window {
+    aiHub: AiHubApi;
+  }
+}

@@ -1,0 +1,637 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export interface GitCommandResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+}
+
+export async function runGit(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd,
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+      env: {
+        ...process.env,
+        LC_ALL: 'C.UTF-8',
+        ...env,
+      },
+    });
+    return stdout.trimEnd();
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    throw new Error(`git ${args.join(' ')} failed: ${e.stderr || e.stdout || e.message}`);
+  }
+}
+
+export async function runShellVerification(
+  commands: string[],
+  cwd: string,
+  timeoutMs = 90_000,
+  signal?: AbortSignal,
+): Promise<{ passed: boolean; skipped: boolean; combinedOutput: string }> {
+  if (!commands.some(command => command.trim())) {
+    return { passed: false, skipped: true, combinedOutput: '（本轮未配置额外验证命令，跳过执行）' };
+  }
+
+  const logs: string[] = [];
+  let allPassed = true;
+
+  for (const cmd of commands) {
+    signal?.throwIfAborted();
+    const trimmed = cmd.trim();
+    if (!trimmed) continue;
+
+    const single = await new Promise<{ code: number; output: string }>((resolve) => {
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', trimmed], {
+        cwd,
+        windowsHide: true,
+        env: { ...process.env, CI: 'true' },
+      });
+
+      let buf = '';
+      const onAbort = () => child.kill();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        child.kill();
+        buf += `\n[TIMEOUT after ${timeoutMs}ms]`;
+      }, timeoutMs);
+
+      child.stdout.on('data', (d) => {
+        buf += d.toString();
+      });
+      child.stderr.on('data', (d) => {
+        buf += d.toString();
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ code: code ?? 1, output: buf.trim() });
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ code: 1, output: String(err) });
+      });
+    });
+
+    signal?.throwIfAborted();
+    logs.push(`$ ${trimmed}\n[exit=${single.code}]\n${single.output || '(no output)'}`);
+    if (single.code !== 0) {
+      allPassed = false;
+      break;
+    }
+  }
+
+  return {
+    passed: allPassed,
+    skipped: false,
+    combinedOutput: logs.join('\n\n'),
+  };
+}
+
+export class MainMergeConflict extends Error {}
+
+function validatedWorktreeFile(worktreePath: string, relativePath: string): { absolute: string; relative: string } {
+  const relative = relativePath.replaceAll('\\', '/');
+  const parts = relative.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..' || /^\.git$/i.test(part)
+    || /[:\x00-\x1f]/.test(part) || (process.platform === 'win32' && /[. ]$/.test(part)))) {
+    throw new Error('无效的沙箱文件路径。');
+  }
+
+  const root = fs.realpathSync(worktreePath);
+  let directory = root;
+  for (const part of parts.slice(0, -1)) {
+    directory = path.join(directory, part);
+    const entry = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) {
+      throw new Error('文件路径经过沙箱中的链接或非目录项。');
+    }
+  }
+  const absolute = path.join(root, ...parts);
+  if (fs.lstatSync(absolute, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error('请选择单个文件。');
+  }
+  return { absolute, relative };
+}
+
+export class GitWorktreeManager {
+  private worktreesBaseDir: string;
+
+  constructor(worktreesBaseDir: string) {
+    this.worktreesBaseDir = worktreesBaseDir;
+    fs.mkdirSync(this.worktreesBaseDir, { recursive: true });
+  }
+
+  getWorktreesBaseDir(): string {
+    return this.worktreesBaseDir;
+  }
+
+  getOpsWorkspacePath(): string {
+    const opsDir = path.join(this.worktreesBaseDir, 'ops-workspace');
+    fs.mkdirSync(opsDir, { recursive: true });
+    return opsDir;
+  }
+
+  async cleanupWorktreeFolders(
+    removableDirs: Array<{ dirName: string; repoPath?: string }>,
+    repoPathsToPrune: string[],
+  ): Promise<{ removedCount: number; freedBytes: number }> {
+    const calcDirSize = (dirPath: string): number => {
+      let total = 0;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return 0;
+      }
+      for (const entry of entries) {
+        const full = path.join(dirPath, entry.name);
+        try {
+          if (entry.isDirectory()) {
+            total += calcDirSize(full);
+          } else if (entry.isFile() || entry.isSymbolicLink()) {
+            total += fs.lstatSync(full).size;
+          }
+        } catch {
+          // ignore unreadable entries
+        }
+      }
+      return total;
+    };
+
+    let removedCount = 0;
+    let freedBytes = 0;
+    const pruneSet = new Set<string>(repoPathsToPrune.filter((p) => Boolean(p && fs.existsSync(p))));
+
+    for (const item of removableDirs) {
+      if (!item.dirName || item.dirName === 'ops-workspace' || item.dirName === 'pr-bundles') {
+        continue;
+      }
+      const targetDir = path.join(this.worktreesBaseDir, item.dirName);
+      if (!fs.existsSync(targetDir)) continue;
+
+      const bytes = calcDirSize(targetDir);
+      if (item.repoPath && fs.existsSync(item.repoPath)) {
+        pruneSet.add(item.repoPath);
+        try {
+          const subEntries = fs.readdirSync(targetDir, { withFileTypes: true });
+          for (const sub of subEntries) {
+            if (sub.isDirectory()) {
+              const subPath = path.join(targetDir, sub.name);
+              await runGit(['worktree', 'remove', '--force', subPath], item.repoPath).catch(() => {});
+            }
+          }
+        } catch {
+          // fall through to fs.rmSync
+        }
+      }
+
+      try {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+        removedCount += 1;
+        freedBytes += bytes;
+      } catch {
+        // ignore locked folders
+      }
+    }
+
+    for (const repoPath of pruneSet) {
+      await runGit(['worktree', 'prune'], repoPath).catch(() => {});
+    }
+
+    return { removedCount, freedBytes };
+  }
+
+  /**
+   * Ensures target directory is a valid Git repository with at least one commit.
+   */
+  async ensureGitRepository(repoPath: string): Promise<{ branch: string; headSha: string }> {
+    if (!fs.existsSync(repoPath)) {
+      fs.mkdirSync(repoPath, { recursive: true });
+    }
+
+    let isRepo = false;
+    try {
+      const inside = await runGit(['rev-parse', '--is-inside-work-tree'], repoPath);
+      isRepo = inside.trim() === 'true';
+    } catch {
+      isRepo = false;
+    }
+
+    if (!isRepo) {
+      await runGit(['init', '-b', 'main'], repoPath).catch(async () => {
+        await runGit(['init'], repoPath);
+      });
+      await runGit(['config', 'user.name', 'AI-Hub-Orchestrator'], repoPath);
+      await runGit(['config', 'user.email', 'ai-hub@local.dev'], repoPath);
+      await runGit(['config', 'core.longpaths', 'true'], repoPath);
+    }
+
+    // Ensure local git user identity exists for commits if global config lacks one
+    await runGit(['config', 'user.name'], repoPath).catch(async () => {
+      await runGit(['config', 'user.name', 'AI-Hub-Orchestrator'], repoPath);
+      await runGit(['config', 'user.email', 'ai-hub@local.dev'], repoPath);
+    });
+
+    let headSha = '';
+    try {
+      headSha = (await runGit(['rev-parse', 'HEAD'], repoPath)).trim();
+    } catch {
+      // Repository has zero commits: create an initial baseline commit
+      const gitignorePath = path.join(repoPath, '.gitignore');
+      if (!fs.existsSync(gitignorePath)) {
+        fs.writeFileSync(gitignorePath, 'node_modules/\ndist/\n.env\n', 'utf-8');
+      }
+      await runGit(['add', '-A'], repoPath);
+      await runGit(['commit', '--allow-empty', '-m', 'chore: initialize repository baseline'], repoPath);
+      headSha = (await runGit(['rev-parse', 'HEAD'], repoPath)).trim();
+    }
+
+    let branch = 'main';
+    try {
+      const b = (await runGit(['symbolic-ref', '--short', 'HEAD'], repoPath)).trim();
+      if (b) branch = b;
+    } catch {
+      // Fallback via rev-parse --abbrev-ref
+      try {
+        branch = (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath)).trim() || 'HEAD';
+      } catch {
+        branch = 'HEAD';
+      }
+    }
+
+    return { branch, headSha };
+  }
+
+  async createRunSandbox(
+    repoPath: string,
+    runId: string,
+  ): Promise<{
+    sourceBranch: string;
+    integrationBranch: string;
+    worktreePath: string;
+    baselineSha: string;
+  }> {
+    const { branch: sourceBranch, headSha: baselineSha } = await this.ensureGitRepository(repoPath);
+    const shortId = runId.slice(0, 8);
+    const integrationBranch = `ai-hub/task-${shortId}`;
+    const worktreePath = path.join(this.worktreesBaseDir, runId, 'integration');
+
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    await runGit(['worktree', 'prune'], repoPath).catch(() => {});
+    await runGit(['worktree', 'add', '-b', integrationBranch, worktreePath, baselineSha], repoPath);
+
+    return {
+      sourceBranch,
+      integrationBranch,
+      worktreePath,
+      baselineSha,
+    };
+  }
+
+  /**
+   * Creates an isolated secondary Git worktree for Sol Backend Specialist in Scheme A.
+   */
+  async createChildWorktree(
+    repoPath: string,
+    runId: string,
+    label: string,
+    baseSha: string,
+  ): Promise<{ branchName: string; worktreePath: string }> {
+    const branchName = `ai-hub/${runId.slice(0, 8)}-${label}-${Date.now().toString(36)}`;
+    const wtPath = path.join(this.worktreesBaseDir, runId, label);
+
+    if (fs.existsSync(wtPath)) {
+      await runGit(['worktree', 'remove', '--force', wtPath], repoPath).catch(() => {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      });
+      await runGit(['worktree', 'prune'], repoPath).catch(() => {});
+    }
+
+    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+    await runGit(['worktree', 'add', '-b', branchName, wtPath, baseSha], repoPath);
+    return { branchName, worktreePath: wtPath };
+  }
+
+  async removeChildWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {
+    if (fs.existsSync(worktreePath)) {
+      await runGit(['worktree', 'remove', '--force', worktreePath], repoPath).catch(() => {
+        fs.rmSync(worktreePath, { recursive: true, force: true });
+      });
+      await runGit(['worktree', 'prune'], repoPath).catch(() => {});
+    }
+    if (branchName) {
+      await runGit(['branch', '-D', branchName], repoPath).catch(() => {});
+    }
+  }
+
+  /**
+   * Captures Unified Diff (including newly created untracked files!) against baseSha.
+   */
+  async captureDiffAgainst(
+    worktreePath: string,
+    baseSha: string,
+  ): Promise<{ diffPatch: string; changedFiles: string[] }> {
+    // Intent-to-add untracked files so git diff includes brand-new files without committing
+    await runGit(['add', '-N', '.'], worktreePath).catch(() => {});
+
+    const diffPatch = await runGit(['diff', '--unified=4', baseSha], worktreePath);
+    const namesRaw = await runGit(['diff', '--name-only', '-z', baseSha], worktreePath);
+    const changedFiles = namesRaw.split('\0').filter(Boolean);
+
+    return { diffPatch, changedFiles };
+  }
+
+  /**
+   * Reads full content of modified files (capped safely) for clean-room cross-review context.
+   */
+  readChangedFileSnapshots(worktreePath: string, changedFiles: string[], maxTotalChars = 48_000): string {
+    const sections: string[] = [];
+    let used = 0;
+
+    for (const rel of changedFiles) {
+      const fullPath = path.join(worktreePath, rel);
+      if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        sections.push(`### [DELETED] ${rel}`);
+        continue;
+      }
+      const content = fs.readFileSync(fullPath, 'utf-8');
+      const snippet =
+        content.length > 10_000 ? `${content.slice(0, 10_000)}\n... [truncated]` : content;
+      if (used + snippet.length > maxTotalChars) {
+        sections.push(`### ${rel}\n[Omitted full text due to context cap; inspect Unified Diff]`);
+        continue;
+      }
+      used += snippet.length;
+      sections.push(`### FILE: ${rel}\n\`\`\`\n${snippet}\n\`\`\``);
+    }
+
+    return sections.join('\n\n');
+  }
+
+  /**
+   * Commits all changes in a worktree as an immutable stage checkpoint.
+   */
+  async commitAll(worktreePath: string, message: string): Promise<string> {
+    await runGit(['add', '-A'], worktreePath);
+    const status = await runGit(['status', '--porcelain'], worktreePath);
+    if (status.trim().length > 0) {
+      await runGit(['commit', '-m', message], worktreePath);
+    }
+    return (await runGit(['rev-parse', 'HEAD'], worktreePath)).trim();
+  }
+
+  /**
+   * Merges a child branch (e.g. Sol's backend branch) into the main integration worktree.
+   */
+  async mergeBranchIntoWorktree(
+    integrationWorktreePath: string,
+    sourceBranchName: string,
+    commitMsg: string,
+  ): Promise<{ conflicted: boolean; conflictSummary?: string }> {
+    // Commit pending work in integration worktree first so merge is clean
+    await this.commitAll(integrationWorktreePath, 'chore: pre-merge snapshot');
+
+    try {
+      await runGit(['merge', '--no-ff', '-m', commitMsg, sourceBranchName], integrationWorktreePath);
+      return { conflicted: false };
+    } catch (err: unknown) {
+      // Leave conflict markers or resolve via integration agent!
+      const status = await runGit(['status', '--short'], integrationWorktreePath).catch(() => '');
+      return {
+        conflicted: true,
+        conflictSummary: `${String(err)}\n${status}`,
+      };
+    }
+  }
+
+  /**
+   * Rolls back the integration worktree to a specific checkpoint commit SHA (for model hot-swap rerun).
+   */
+  async resetWorktreeToSha(worktreePath: string, targetSha: string): Promise<void> {
+    await runGit(['merge', '--abort'], worktreePath).catch(() => {});
+    await runGit(['reset', '--hard', targetSha], worktreePath);
+    await runGit(['clean', '-fd'], worktreePath);
+  }
+
+  /**
+   * Ensures an integration worktree exists for a run (recreating from current main HEAD
+   * when continuing after merge/revert or when the worktree folder is missing).
+   */
+  async ensureIntegrationWorktree(
+    repoPath: string,
+    runId: string,
+    integrationBranch: string,
+    recreateFromMainHead = false,
+  ): Promise<{
+    sourceBranch: string;
+    integrationBranch: string;
+    worktreePath: string;
+    headSha: string;
+  }> {
+    const { branch: sourceBranch, headSha: mainHeadSha } = await this.ensureGitRepository(repoPath);
+    const worktreePath = path.join(this.worktreesBaseDir, runId, 'integration');
+
+    const existsAndValid =
+      fs.existsSync(worktreePath) &&
+      (await runGit(['rev-parse', '--is-inside-work-tree'], worktreePath)
+        .then((v) => v.trim() === 'true')
+        .catch(() => false));
+
+    if (!recreateFromMainHead && existsAndValid) {
+      const headSha = await this.commitAll(worktreePath, 'chore: pre-followup snapshot');
+      return { sourceBranch, integrationBranch, worktreePath, headSha };
+    }
+
+    if (fs.existsSync(worktreePath)) {
+      await runGit(['worktree', 'remove', '--force', worktreePath], repoPath).catch(() => {
+        fs.rmSync(worktreePath, { recursive: true, force: true });
+      });
+    }
+    await runGit(['worktree', 'prune'], repoPath).catch(() => {});
+
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    await runGit(['worktree', 'add', '-B', integrationBranch, worktreePath, mainHeadSha], repoPath);
+
+    return {
+      sourceBranch,
+      integrationBranch,
+      worktreePath,
+      headSha: mainHeadSha,
+    };
+  }
+
+  /**
+   * Merges the verified integration branch back into the user's primary repository workspace.
+   */
+  async mergeBackToMainRepo(
+    repoPath: string,
+    integrationBranch: string,
+    summary: string,
+    sourceBranch?: string,
+  ): Promise<string> {
+    const checkedOut = await runGit(['symbolic-ref', '--short', 'HEAD'], repoPath);
+    if (sourceBranch && checkedOut !== sourceBranch) {
+      throw new Error('请先在主仓库检出源分支 ' + sourceBranch + '。');
+    }
+    if (await runGit(['status', '--porcelain'], repoPath) || await this.hasGitState(repoPath, 'MERGE_HEAD')) {
+      throw new Error('主仓库有未提交内容或正在合并，请先处理后重试。');
+    }
+    try {
+      await runGit(['merge', '--no-ff', '-m', summary, integrationBranch], repoPath);
+    } catch (error) {
+      if (await this.hasGitState(repoPath, 'MERGE_HEAD')) {
+        let conflicts: string[] = [];
+        try {
+          conflicts = await this.listConflictedFiles(repoPath);
+        } finally {
+          await runGit(['merge', '--abort'], repoPath);
+        }
+        if (conflicts.length) throw new MainMergeConflict(conflicts.join('\n'), { cause: error });
+      }
+      throw error;
+    }
+    return runGit(['rev-parse', 'HEAD'], repoPath);
+  }
+
+  private async hasGitState(worktreePath: string, name: string): Promise<boolean> {
+    const statePath = await runGit(['rev-parse', '--git-path', name], worktreePath);
+    return fs.existsSync(path.resolve(worktreePath, statePath));
+  }
+
+  private async listConflictedFiles(worktreePath: string): Promise<string[]> {
+    return (await runGit(['diff', '--name-only', '--diff-filter=U', '-z'], worktreePath))
+      .split('\0').filter(Boolean);
+  }
+
+  private async rebaseStep(worktreePath: string, args: string[]): Promise<string[]> {
+    try {
+      await runGit(['-c', 'core.editor=true', ...args], worktreePath, { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' });
+      return [];
+    } catch (error) {
+      const conflicts = await this.listConflictedFiles(worktreePath);
+      if (conflicts.length) return conflicts;
+      throw error;
+    }
+  }
+
+  async rebaseWorktreeOnto(worktreePath: string, upstreamSha: string): Promise<string[]> {
+    return this.rebaseStep(worktreePath, ['rebase', '--rebase-merges', upstreamSha]);
+  }
+
+  async completeRebaseAfterResolve(worktreePath: string, files: string[]): Promise<string[]> {
+    for (const relative of files) {
+      const { absolute } = validatedWorktreeFile(worktreePath, relative);
+      if (fs.lstatSync(absolute, { throwIfNoEntry: false })?.isFile()
+        && /^(?:<{7,} |={7,}$|>{7,} |\|{7,} )/m.test(fs.readFileSync(absolute, 'utf8').replace(/\r/g, ''))) {
+        throw new Error('文件仍有冲突标记：' + relative);
+      }
+    }
+    await runGit(['add', '-A'], worktreePath);
+    if (!await runGit(['diff', '--cached', '--name-only'], worktreePath)
+      && !await this.hasGitState(worktreePath, 'MERGE_HEAD')) {
+      return this.rebaseStep(worktreePath, ['rebase', '--skip']);
+    }
+    return this.rebaseStep(worktreePath, ['rebase', '--continue']);
+  }
+
+  async abortRebase(worktreePath: string): Promise<void> {
+    if (await this.hasGitState(worktreePath, 'rebase-merge') || await this.hasGitState(worktreePath, 'rebase-apply')) {
+      await runGit(['rebase', '--abort'], worktreePath);
+    }
+  }
+
+  resolveSimulatedRebaseConflicts(worktreePath: string, files: string[]): void {
+    for (const relative of files) {
+      const { absolute } = validatedWorktreeFile(worktreePath, relative);
+      if (!fs.lstatSync(absolute, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('模拟变基仅支持文本冲突：' + relative);
+      }
+      const contents = fs.readFileSync(absolute, 'utf8');
+      const merged = contents.replace(
+        /^<{7,} [^\r\n]*\r?\n([\s\S]*?)(?:^\|{7,} [^\r\n]*\r?\n[\s\S]*?)?^={7,}\r?\n([\s\S]*?)^>{7,} [^\r\n]*(?:\r?\n|$)/gm,
+        (_block, upstream: string, task: string) => upstream === task ? upstream : upstream + task,
+      );
+      if (merged === contents) throw new Error('模拟变基没有找到文本冲突标记：' + relative);
+      fs.writeFileSync(absolute, merged, 'utf8');
+    }
+  }
+
+  async discardFileInWorktree(
+    worktreePath: string,
+    baselineSha: string,
+    relFilePath: string,
+  ): Promise<{ diffPatch: string; changedFiles: string[] }> {
+    const { absolute, relative } = validatedWorktreeFile(worktreePath, relFilePath);
+    const baseline = await runGit(['rev-parse', '--verify', baselineSha + '^{commit}'], worktreePath);
+    const type = await runGit(['cat-file', '-t', baseline + ':' + relative], worktreePath).catch(() => '');
+    if (type && type !== 'blob') throw new Error('请选择基线中的单个文件。');
+    if (type) {
+      await runGit(['--literal-pathspecs', 'checkout', baseline, '--', relative], worktreePath);
+    } else {
+      await runGit(['--literal-pathspecs', 'rm', '-f', '--ignore-unmatch', '--', relative], worktreePath);
+      fs.rmSync(absolute, { force: true });
+    }
+    await this.commitAll(worktreePath, 'chore: discard ' + relative);
+    return this.captureDiffAgainst(worktreePath, baseline);
+  }
+
+  /**
+   * Safely reverts a previously merged commit in the user's primary repository
+   * (automatically handling both merge commits via `-m 1` and regular commits).
+   */
+  async revertMergedCommit(repoPath: string, mergedSha: string): Promise<string> {
+    let isMergeCommit = false;
+    try {
+      await runGit(['rev-parse', '--verify', `${mergedSha}^2`], repoPath);
+      isMergeCommit = true;
+    } catch {
+      isMergeCommit = false;
+    }
+
+    if (isMergeCommit) {
+      await runGit(['revert', '-m', '1', '--no-edit', mergedSha], repoPath);
+    } else {
+      await runGit(['revert', '--no-edit', mergedSha], repoPath);
+    }
+    return (await runGit(['rev-parse', 'HEAD'], repoPath)).trim();
+  }
+
+  /**
+   * Builds a concise repository file tree snapshot for Stage 1 Carbon Planner.
+   */
+  buildRepoOverview(worktreePath: string, maxFiles = 220): string {
+    const ignored = new Set(['.git', 'node_modules', 'dist', 'dist-electron', '__pycache__', '.venv', 'venv', 'target', 'build']);
+    const files: string[] = [];
+
+    const walk = (dir: string, relPrefix = '') => {
+      if (files.length >= maxFiles) return;
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (ignored.has(entry.name)) continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full, rel);
+        } else {
+          files.push(rel);
+          if (files.length >= maxFiles) break;
+        }
+      }
+    };
+
+    walk(worktreePath);
+    if (files.length === 0) {
+      return '(Empty repository — ready for greenfield project scaffolding)';
+    }
+    return files.join('\n');
+  }
+}

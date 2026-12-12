@@ -1,0 +1,1073 @@
+import { normalizeArchitecturePlan } from './architecturePlan.ts';
+import type { RoleTurnOptions } from './drivers/index.ts';
+import { assertWriteAllowed, getToolDeclarations, resolveSafePath, type DeepseekToolDelegateFn } from './drivers/sandboxTools.ts';
+import { type GitWorktreeManager, runGit, runShellVerification } from './gitWorktree.ts';
+import { extractJsonObject } from './jsonExtract.ts';
+import {
+  buildAstraAlgoAuditPrompts, buildCarbonArchReviewPrompts, buildClaudeEngAuditPrompts,
+  buildCrossRebuttalPrompt, buildDeepseekAutoChorePrompts, buildFinalAstraAuditPrompts,
+  buildPlannerPrompts, buildSchemeBCommanderPrompts, buildSchemeBSolWorkerPrompts,
+  buildSingleDirectExecPrompts, buildStage1PlanAuditPrompts, buildStage1PlanRevisionPrompts,
+} from './prompts.ts';
+import type {
+  ArchitecturePlan, DualCrossReviewResult, FinalAuditReport, ReviewFinding, RoleBinding,
+  RoleSlotId, RoundExecutionRecord, RoundSpec, SingleReviewerReport, TaskRun, TelemetryEvent,
+} from './types.ts';
+import { executionKind, type WorkflowGraph, type WorkflowNode, type WorkflowNodeRunState } from './workflowGraph.ts';
+
+interface Verification { nodeId: string; passed: boolean; text: string; skipped?: boolean; humanApproved?: boolean }
+interface Workspace { sha: string; verifications: Verification[] }
+interface Output {
+  done?: true;
+  task?: string;
+  plan?: ArchitecturePlan;
+  directive?: string;
+  workerDirectives?: Record<string, string>;
+  workspace?: Workspace;
+  verify_log?: Verification[];
+  verdict?: SingleReviewerReport;
+  tool_bus?: string;
+}
+
+export interface WorkflowRuntime {
+  outputs: Record<string, Output>;
+  attempts: Record<string, number>;
+  commanderSteps: Record<string, number>;
+  roundIndex: number;
+  failedScopes: Record<string, ReviewFinding[]>;
+  waiting?: { nodeId: string; kind: 'plan' | 'code' | 'verify' | 'final'; retryNodes?: string[] };
+  decision?: 'approve' | 'retry';
+  guidance?: string;
+  finalForced?: string[];
+}
+
+type ModelTurn = Pick<RoleTurnOptions, 'systemPrompt' | 'userPrompt'>;
+type DriverTurn = Omit<RoleTurnOptions, 'db' | 'agyBridgeScriptPath' | 'onBeforeInvoke' | 'onUsage' | 'onFailover'>;
+
+interface EngineServices {
+  git: GitWorktreeManager;
+  signal: AbortSignal;
+  publish: (run: TaskRun) => void;
+  read: () => TaskRun;
+  invoke: (turn: DriverTurn) => Promise<{ finalText: string; usage?: { totalTokens: number } }>;
+  modelName: (id: string) => string;
+  memory: (run: TaskRun, extraPinned?: string[]) => string;
+  log: (slot: RoleSlotId | undefined, kind: TelemetryEvent['kind'], title: string, text: string, model?: string) => void;
+  notify: (title: string, body: string) => void;
+  dequeue: () => Promise<boolean>;
+  hasQueuedMessages: () => boolean;
+  merge: () => Promise<unknown>;
+  scrub: (value: string) => string;
+}
+
+const isWorker = (node: WorkflowNode) => executionKind(node) === 'coder' || executionKind(node) === 'commander';
+const now = () => new Date().toISOString();
+const builtinToolNames = new Set(getToolDeclarations({ writable: true, allowShellCommands: true }).map(({ name }) => name));
+const findingCategories = new Set(['architecture', 'contract_mismatch', 'algorithm_complexity', 'edge_case',
+  'concurrency_safety', 'security', 'correctness']);
+
+function links(graph: WorkflowGraph) {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const edges = graph.edges.filter((edge) => !nodes.get(edge.target)?.bypassed ||
+    !['verdicts', 'tools', 'verify_log'].includes(edge.targetPort));
+  const from = (id: string) => edges.filter((edge) => edge.source === id);
+  const into = (id: string) => edges.filter((edge) => edge.target === id);
+  const walk = (ids: string[], forward: boolean) => {
+    const visited = new Set(ids);
+    const queue = [...ids];
+    for (const id of queue) {
+      for (const edge of forward ? from(id) : into(id)) {
+        const other = forward ? edge.target : edge.source;
+        if (visited.has(other)) continue;
+        visited.add(other);
+        queue.push(other);
+      }
+    }
+    return visited;
+  };
+  return { nodes, from, into, walk };
+}
+
+export function assertRunnableWorkflow(graph: WorkflowGraph, localModels?: Set<string>): void {
+  const { from, into, walk } = links(graph);
+  const tasks = graph.nodes.filter((node) => executionKind(node) === 'task_input').map((node) => node.id);
+  const reachable = walk(tasks, true);
+  const deliveries = graph.nodes.filter((node) => executionKind(node) === 'delivery_output' && reachable.has(node.id));
+  if (!tasks.length || !deliveries.length) throw new Error('请将任务起点与交付节点通过工作区链路连接后启动。');
+  const used = walk(deliveries.map((node) => node.id), false);
+  for (const node of graph.nodes) {
+    if (!used.has(node.id) || node.bypassed) continue;
+    const modelId = node.kind === 'delivery_output'
+      ? node.config.enableFinalAudit && node.config.finalAuditorModelSpecId : node.config.modelSpecId;
+    if (localModels && modelId && modelId.startsWith('local:') && !localModels.has(modelId)) {
+      throw new Error(`「${node.title}」未绑定可用的本地模型，请在画布中重新选择。`);
+    }
+    const sockets = new Set(into(node.id).map((edge) => edge.targetPort));
+    if (executionKind(node) === 'planner' && !sockets.has('task')) throw new Error(`「${node.title}」缺少任务输入。`);
+    if (isWorker(node) && !['task', 'plan', 'directive'].some((port) => sockets.has(port))) {
+      throw new Error(`「${node.title}」需要任务、方案或指令输入。`);
+    }
+    if (executionKind(node) === 'plan_consensus_gate' && (!sockets.has('plan') || !sockets.has('verdicts'))) {
+      throw new Error(`「${node.title}」需要方案及至少一位审计员的结论。`);
+    }
+    if (['shell_verify', 'code_consensus_gate', 'delivery_output'].includes(executionKind(node)) && !sockets.has('workspace')) {
+      throw new Error(`「${node.title}」缺少工作区输入。`);
+    }
+    if (executionKind(node) === 'code_consensus_gate' && !sockets.has('verdicts')) {
+      throw new Error(`「${node.title}」需要至少一位审计员的结论。`);
+    }
+    if (executionKind(node) === 'reviewer' && !['plan', 'workspace', 'verify_log'].some((port) => sockets.has(port))) {
+      throw new Error(`「${node.title}」缺少审计材料。`);
+    }
+    if (executionKind(node) === 'reviewer' && (sockets.has('workspace') || sockets.has('verify_log'))
+      && from(node.id).some((edge) => graph.nodes.find((target) => target.id === edge.target)?.kind === 'plan_consensus_gate'
+        && used.has(edge.target))) {
+      throw new Error(`「${node.title}」的方案审计只能接入方案端口。请另建代码审计节点。`);
+    }
+  }
+}
+
+function slotFor(node: WorkflowNode): RoleSlotId {
+  if (executionKind(node) === 'planner') return 'planner';
+  if (executionKind(node) === 'tool_agent') return 'auto_chore';
+  if (executionKind(node) === 'commander') return 'executor_lead';
+  if (executionKind(node) === 'advisor') return 'executor_lead';
+  if (executionKind(node) === 'coder') return node.config.modelSpecId === 'neon' ? 'executor_lead' : 'backend_builder';
+  if (executionKind(node) === 'delivery_output' || node.config.auditFocus === 'algorithm') return 'auditor_algo_core';
+  return node.config.auditFocus === 'engineering_security' || node.config.auditFocus === 'custom'
+    ? 'reviewer_claude' : 'reviewer_arch';
+}
+
+function finding(id: string, title: string, detail: string, file = '(review)'): ReviewFinding {
+  return { id, reviewer: 'carbon_arch', severity: 'blocker', category: 'correctness', file,
+    title, detail, suggestedFix: detail };
+}
+
+function isBlocking(item: ReviewFinding, strict = true) {
+  return item.severity === 'blocker' || (strict && item.severity === 'major');
+}
+
+function projectReview(report: SingleReviewerReport | undefined,
+  role: SingleReviewerReport['reviewerRole']): SingleReviewerReport {
+  return report ?? { reviewerRole: role, skipped: true, modelDisplayName: '—', channelUsed: 'dry_run_sim',
+    approved: true, summary: '此工作流未连接该角色。', findings: [] };
+}
+
+function resetRound(runtime: WorkflowRuntime, ids: Iterable<string>, roundIndex: number) {
+  for (const id of ids) delete runtime.outputs[id];
+  runtime.attempts = {};
+  runtime.commanderSteps = {};
+  runtime.failedScopes = {};
+  runtime.waiting = undefined;
+  runtime.decision = undefined;
+  runtime.guidance = undefined;
+  runtime.finalForced = [];
+  runtime.roundIndex = roundIndex;
+}
+
+function workflowPhases(graph: WorkflowGraph) {
+  const graphLinks = links(graph);
+  const { walk } = graphLinks;
+  const taskReach = walk(graph.nodes.filter((node) => executionKind(node) === 'task_input').map((node) => node.id), true);
+  const deliveries = graph.nodes.filter((node) => executionKind(node) === 'delivery_output' && taskReach.has(node.id));
+  const used = walk(deliveries.map((node) => node.id), false);
+  const planIds = walk(graph.nodes.filter((node) => used.has(node.id) &&
+    ['planner', 'plan_consensus_gate'].includes(executionKind(node))).map((node) => node.id), false);
+  const roundNodes = graph.nodes.filter((node) => used.has(node.id) && !planIds.has(node.id)
+    && !['task_input', 'tool_agent', 'delivery_output'].includes(executionKind(node)));
+  const roundIds = [...roundNodes, ...deliveries].map((node) => node.id);
+  const preNodes = graph.nodes.filter((node) => used.has(node.id) &&
+    (planIds.has(node.id) || executionKind(node) === 'task_input' || executionKind(node) === 'tool_agent'));
+  return { ...graphLinks, deliveries, used, planIds, roundNodes, roundIds, preNodes };
+}
+
+export function restartWorkflowExecution(run: TaskRun, replan: boolean): void {
+  run.activeNodeIds = [];
+  if (replan || !run.workflowRuntime || !run.workflowGraph) {
+    run.workflowRuntime = undefined;
+    run.nodeStates = undefined;
+    return;
+  }
+  const { roundIds } = workflowPhases(run.workflowGraph);
+  resetRound(run.workflowRuntime, roundIds, run.currentRoundIndex);
+  for (const id of roundIds) if (run.nodeStates) delete run.nodeStates[id];
+}
+
+export async function executeWorkflowGraphRun(initialRun: TaskRun, svc: EngineServices): Promise<void> {
+  let run = initialRun;
+  const graph = run.workflowGraph!;
+  assertRunnableWorkflow(graph);
+  const { nodes, from, into, walk, deliveries, used, planIds, roundNodes, roundIds, preNodes } = workflowPhases(graph);
+  const defaultPlan = normalizeArchitecturePlan('', run.instruction);
+  const runtime: WorkflowRuntime = run.workflowRuntime ??= { outputs: Object.create(null), attempts: Object.create(null),
+    commanderSteps: Object.create(null), roundIndex: -1, failedScopes: Object.create(null) };
+  const out = runtime.outputs;
+  const roundDiffs = new Map<string, ReturnType<GitWorktreeManager['captureDiffAgainst']>>();
+  run.nodeStates ??= Object.create(null);
+  run.activeNodeIds = [];
+  for (const node of graph.nodes) {
+    const state = run.nodeStates![node.id];
+    if (!state || state.status === 'running') run.nodeStates![node.id] = { ...state, status: 'pending' };
+  }
+  const state = (node: WorkflowNode, patch: Partial<WorkflowNodeRunState>) => {
+    const previous = run.nodeStates![node.id] ?? { status: 'pending' };
+    run.nodeStates![node.id] = { ...previous, ...patch, summary: patch.summary === undefined
+      ? previous.summary : svc.scrub(patch.summary).slice(0, 12_000) };
+    run.activeNodeIds = Object.keys(run.nodeStates!).filter((id) => run.nodeStates![id].status === 'running');
+    svc.publish(run);
+  };
+  const start = (node: WorkflowNode) => state(node, { status: 'running', startedAt: now(), durationMs: undefined,
+    attempt: (run.nodeStates![node.id]?.attempt ?? 0) + 1, summary: '' });
+  const finish = (node: WorkflowNode, status: WorkflowNodeRunState['status'], summary: string) => {
+    const startedAt = run.nodeStates![node.id]?.startedAt;
+    state(node, { status, durationMs: startedAt ? Date.now() - Date.parse(startedAt) : undefined, summary });
+  };
+  const emit = (node: WorkflowNode, kind: TelemetryEvent['kind'], content: string) => {
+    const binding = bindingFor(node);
+    const name = node.config.modelSpecId || node.config.finalAuditorModelSpecId
+      ? binding.customModelOverride || svc.modelName(binding.modelSpecId) : undefined;
+    svc.log(name ? binding.slotId : undefined, kind, node.title, content, name);
+  };
+  const inputs = (node: WorkflowNode, port: keyof Output) => into(node.id)
+    .filter((edge) => edge.targetPort === port || (port === 'verdict' && edge.targetPort === 'verdicts')
+      || (port === 'tool_bus' && edge.targetPort === 'tools'))
+    .map((edge) => out[edge.source]?.[edge.sourcePort as keyof Output] ?? out[edge.source]?.[port])
+    .filter((value) => value !== undefined);
+  const incomingPlans = (node: WorkflowNode) => into(node.id).flatMap((edge) => {
+    const output = out[edge.source];
+    return output?.plan && ['plan', 'workspace', 'directive', 'verify_log'].includes(edge.sourcePort) ? [output.plan] : [];
+  });
+  const planFor = (node: WorkflowNode) => incomingPlans(node)[0] ?? defaultPlan;
+  const verifications = (node: WorkflowNode) => [...new Map([
+    ...(inputs(node, 'workspace') as Workspace[]).flatMap((item) => item.verifications),
+    ...(inputs(node, 'verify_log') as Verification[][]).flat(),
+  ].map((item) => [item.nodeId, item])).values()];
+  const instructionFor = (node: WorkflowNode) => {
+    const source = into(node.id).find((edge) => edge.targetPort === 'directive' && nodes.get(edge.source)?.bypassed);
+    return (inputs(node, 'task')[0] as string | undefined) ?? (source && out[source.source]?.task) ?? run.instruction;
+  };
+  const activeRound = () => run.rounds[run.currentRoundIndex];
+  const roundFor = (node: WorkflowNode): RoundSpec => {
+    const index = run.currentRoundIndex;
+    const connected = planFor(node);
+    const scheduled = run.plan?.rounds[index];
+    const selected = connected.rounds[index] ?? connected.rounds[0];
+    return scheduled && (scheduled.title.includes('增量迭代') || scheduled.title.includes('队列续接指令') || scheduled.title.includes('中途插话')
+      || scheduled.objective.includes('[中途插话转向]'))
+      ? scheduled : { ...selected, roundIndex: scheduled?.roundIndex ?? index + 1 };
+  };
+  const bindingFor = (node: WorkflowNode): RoleBinding => {
+    const slotId = slotFor(node);
+    const fallback = run.roleBindings[slotId];
+    const final = executionKind(node) === 'delivery_output';
+    const modelSpecId = (final ? node.config.finalAuditorModelSpecId : node.config.modelSpecId) || fallback.modelSpecId;
+    const channel = (final ? node.config.finalAuditorChannel : node.config.channel) ?? fallback.channel;
+    return { ...fallback, slotId, modelSpecId,
+      channel: modelSpecId.startsWith('local:') && channel !== 'dry_run_sim' ? 'api_harness' : channel,
+      thinkingLevel: (final ? node.config.finalAuditorThinking : node.config.thinkingLevel) || fallback.thinkingLevel,
+      customModelOverride: node.config.customModelOverride || (modelSpecId === fallback.modelSpecId ? fallback.customModelOverride : undefined) };
+  };
+  const memory = () => svc.memory(run, (run.followUps ?? [])
+    .filter((entry) => entry.roundIndex === activeRound()?.roundIndex).flatMap((entry) => entry.pinnedFiles ?? []));
+  const attachments = () => [...(run.attachments ?? []), ...(run.followUps ?? [])
+    .filter((entry) => entry.roundIndex === activeRound()?.roundIndex).flatMap((entry) => entry.attachments ?? [])];
+
+  function writePolicy(node: WorkflowNode, defaultWritable: boolean) {
+    const { allowedWritePrefixes, blockedWritePrefixes } = node.config;
+    const writable = node.config.writable ?? defaultWritable;
+    return { writable, allowedWritePrefixes, blockedWritePrefixes,
+      allowShellCommands: writable && !allowedWritePrefixes?.length && !blockedWritePrefixes?.length &&
+        (node.config.allowShellCommands ?? defaultWritable) };
+  }
+
+  async function userPromptFor(node: WorkflowNode, fallback: string) {
+    const template = node.config.userPromptTemplate;
+    if (!template) return fallback;
+    const values: Record<string, string> = {
+      task: instructionFor(node), plan: JSON.stringify(incomingPlans(node)[0] ?? null),
+      directive: into(node.id).filter((edge) => edge.targetPort === 'directive').map((edge) =>
+        out[edge.source]?.workerDirectives?.[node.id] ?? out[edge.source]?.directive ?? '').join('\n'),
+      verify_log: verifications(node).map((v) => v.text).join('\n'),
+      verdicts: JSON.stringify(inputs(node, 'verdict')), memory: memory(), changed_files: '',
+    };
+    if (template.includes('{{changed_files}}')) {
+      values.changed_files = (await svc.git.captureDiffAgainst(run.worktreePath, activeRound()?.baseCommitSha ?? run.baselineSha)).changedFiles.join('\n');
+    }
+    return template.replace(/\{\{(task|plan|directive|verify_log|verdicts|changed_files|memory)\}\}/g, (_, key: string) => values[key]);
+  }
+
+  const protocols: Record<string, string> = {
+    planner: '返回方案 JSON，含 summary、interfaceContract、rounds（含 objective、verificationCommands）。',
+    reviewer: '返回 JSON，含 approved 布尔值、summary、findings 数组（含 severity、file、detail、suggestedFix）。',
+    commander: '返回 JSON，含 action、summary、directive 和按执行节点 id 派单的 directives 对象。',
+    delivery_output: '返回 JSON，含 passed 布尔值、executiveSummary、residualRisks 数组。',
+  };
+  async function turn(node: WorkflowNode, purposeTag: string, prompts: ModelTurn,
+    opts: Partial<DriverTurn> = {}, prepared = false) {
+    const slotId = slotFor(node);
+    const binding = bindingFor(node);
+    const custom = node.config.customPrompt;
+    const result = await svc.invoke({
+      slotId, binding, purposeTag, cwd: run.worktreePath,
+      systemPrompt: (node.config.promptMode === 'override' && custom
+        ? [custom, protocols[executionKind(node)]] : [prompts.systemPrompt, custom]).filter(Boolean).join('\n\n'),
+      userPrompt: prepared ? prompts.userPrompt : await userPromptFor(node, prompts.userPrompt),
+      writable: false, allowShellCommands: false, allowMcpTools: node.config.allowMcpTools === true,
+      enableAutoFailover: run.switches.enableAutoFailover !== false, signal: svc.signal,
+      ephemeralCleanRoom: !opts.writable,
+      onThought: (thought) => emit(node, 'thought', thought),
+      onToolCall: (name, detail) => emit(node, 'tool_call', `${name}: ${detail}`),
+      ...opts,
+    });
+    const previous = run.nodeStates![node.id];
+    state(node, { calls: (previous?.calls ?? 0) + 1,
+      totalTokens: (previous?.totalTokens ?? 0) + (result.usage?.totalTokens ?? 0) });
+    return svc.scrub(result.finalText);
+  }
+
+  const toolRuns = new Map<string, Promise<unknown>>();
+  function delegates(node: WorkflowNode, cwd: string, writable: boolean,
+    allowedWritePrefixes?: string[]) {
+    const connected = into(node.id).filter((edge) => edge.targetPort === 'tools')
+      .map((edge) => nodes.get(edge.source)!).filter((tool) => !tool.bypassed && out[tool.id]?.tool_bus);
+    const named = new Map<string, DeepseekToolDelegateFn>();
+    for (const tool of connected) {
+      const baseName = tool.config.toolName || 'delegate_deepseek_chore';
+      let name = baseName;
+      for (let i = 2; named.has(name) || builtinToolNames.has(name); i++) name = `${baseName.slice(0, 59)}_${i}`;
+      named.set(name, (args) => {
+        const request = async () => {
+          svc.signal.throwIfAborted();
+          const canWrite = writable && !args.readOnly && tool.config.writable !== false;
+          const blockedWritePrefixes = [...(node.config.blockedWritePrefixes ?? []), ...(tool.config.blockedWritePrefixes ?? [])];
+          const prefixes = args.targetPaths?.map((p) => {
+            const { rel } = resolveSafePath(cwd, p);
+            if (!rel || /^[a-z]:|^[\\/]/i.test(p)) throw new Error('工具目标须使用相对路径。');
+            if (canWrite) assertWriteAllowed(rel, { writable: true, allowShellCommands: false, allowedWritePrefixes, blockedWritePrefixes });
+            return rel;
+          });
+          const constraints = [allowedWritePrefixes, prefixes, tool.config.allowedWritePrefixes].filter((list) => list?.length) as string[][];
+          const under = (child: string, parent: string) => {
+            const clean = (p: string) => p.replaceAll('\\', '/').replace(/\/$/, '');
+            return parent === '.' || clean(child) === clean(parent) || clean(child).startsWith(clean(parent) + '/');
+          };
+          const allowed = constraints.length ? constraints.flat().filter((p) =>
+            constraints.every((list) => list.some((parent) => under(p, parent)))) : undefined;
+          if (canWrite && allowed && !allowed.length) throw new Error('委派工具的写入范围没有交集。');
+          const policy = { writable: canWrite, blockedWritePrefixes, allowedWritePrefixes: allowed,
+            allowShellCommands: canWrite && node.config.allowShellCommands !== false && tool.config.allowShellCommands === true &&
+              !allowed?.length && !blockedWritePrefixes.length };
+          start(tool);
+          try {
+            const summary = await guardedWrite(tool, cwd, policy, async (toolCwd) => {
+              const text = await turn(tool, 'auto_chore_deepseek', buildDeepseekAutoChorePrompts({
+                plan: planFor(node), round: roundFor(node), task: args.task, writable: canWrite,
+                allowedWritePrefixes: allowed,
+              }), { cwd: toolCwd, ...policy });
+              await postVerify(tool, out[tool.id], toolCwd);
+              return text;
+            });
+            const record = activeRound();
+            if (record) record.autoChoreSummary = [record.autoChoreSummary, summary].filter(Boolean).join('\n').slice(0, 12_000);
+            finish(tool, 'passed', summary);
+            emit(tool, 'tool_call', summary);
+            return summary;
+          } catch (error) {
+            finish(tool, svc.signal.aborted ? 'pending' : 'failed', String(error));
+            throw error;
+          }
+        };
+        const pending = (toolRuns.get(tool.id) ?? Promise.resolve()).catch(() => {}).then(request);
+        toolRuns.set(tool.id, pending);
+        return pending;
+      });
+    }
+    return named;
+  }
+
+  async function withTools(node: WorkflowNode, tag: string, prompts: ModelTurn, opts: Partial<DriverTurn> = {}) {
+    const named = delegates(node, opts.cwd ?? run.worktreePath, opts.writable === true, opts.allowedWritePrefixes);
+    if (!named.size) return turn(node, tag, prompts, opts);
+    const first = named.values().next().value!;
+    const channel = bindingFor(node).channel;
+    const tools = into(node.id).filter((edge) => edge.targetPort === 'tools').map((edge) => nodes.get(edge.source)!)
+      .filter((tool) => !tool.bypassed && out[tool.id]?.tool_bus);
+    const workflowToolDescriptions = Object.fromEntries([...named.keys()].map((name, i) => [name, tools[i].config.toolDescription ?? '']));
+    const policy = { ...opts, invokeDeepseekTool: first, workflowToolDelegates: Object.fromEntries(named), workflowToolDescriptions };
+    const available = [...named.keys()].map((name, i) => tools[i].config.toolDescription
+      ? name + '（' + tools[i].config.toolDescription + '）' : name).join(', ');
+    const description = `\n\n可按需委派工具：${available}。API 工具可直接调用。CLI/SDK 如需委派，可返回 JSON ${'{"workflowToolCalls":[{"name":"工具名称","task":"子任务","readOnly":true}]}'}，收到工具结果以后继续原工作。`;
+    let userPrompt = await userPromptFor(node, prompts.userPrompt) + description;
+    for (let step = 0; step < 5; step++) {
+      const result = await turn(node, tag, { ...prompts, userPrompt }, policy, true);
+      if (channel === 'api_harness') return result;
+      const response = extractJsonObject<{ workflowToolCalls?: Array<{ name?: string; task?: string; readOnly?: boolean }> }>(result, {});
+      if (!Array.isArray(response.workflowToolCalls) || !response.workflowToolCalls.length) return result;
+      for (const call of response.workflowToolCalls.slice(0, 4)) {
+        const handler = call && named.get(call.name ?? '');
+        if (!handler || typeof call.task !== 'string' || !call.task.trim()) throw new Error('节点请求了无效的工作流工具。');
+        const answer = await handler({ task: call.task, readOnly: call.readOnly });
+        userPrompt += `\n\n工具 ${call.name} 返回：\n${answer}\n请继续原工作。`;
+      }
+    }
+    throw new Error(`「${node.title}」连续委派工具超过本次调用限制。`);
+  }
+
+  async function planner(node: WorkflowNode, revision?: { plan: ArchitecturePlan; findings: ReviewFinding[] }) {
+    const instruction = instructionFor(node);
+    run.status = 'planning';
+    run.statusMessage = `${node.title}正在制定方案…`;
+    const prompts = revision ? buildStage1PlanRevisionPrompts({
+      instruction, plan: revision.plan, findings: revision.findings,
+      astraSummary: run.planAuditHistory?.at(-1)?.astraSummary ?? '',
+      claudeSummary: run.planAuditHistory?.at(-1)?.claudeSummary ?? '',
+    }) : buildPlannerPrompts({ instruction, topology: run.topology,
+      repoTree: svc.git.buildRepoOverview(run.worktreePath), userFeedback: run.userPlanFeedback,
+      projectMemoryBlock: memory() });
+    const result = await withTools(node, revision ? 'stage1_plan_revision_carbon' : 'stage1_plan',
+      prompts, { attachments: attachments() });
+    const plan = normalizeArchitecturePlan(result, instruction);
+    run.plan = plan;
+    return { plan, task: instruction };
+  }
+
+  async function reviewer(node: WorkflowNode): Promise<Output> {
+    const inPlan = planIds.has(node.id);
+    const plan = planFor(node);
+    const role = slotFor(node) as SingleReviewerReport['reviewerRole'];
+    const tag = role === 'auditor_algo_core' ? 'astra' : role === 'reviewer_claude' ? 'claude' : 'carbon';
+    let prompts: ModelTurn;
+    if (inPlan) {
+      prompts = buildStage1PlanAuditPrompts({ instruction: run.instruction, plan,
+        iteration: (run.planAuditHistory?.length ?? 0) + 1, carbonConfirmedReady: true,
+        carbonSummary: plan.summary, reviewer: tag === 'claude' ? 'Claude' : 'Astra' });
+    } else {
+      const record = activeRound();
+      const head = (await runGit(['rev-parse', 'HEAD'], run.worktreePath)).trim();
+      const key = `${record.baseCommitSha}:${head}`;
+      let snapshot = roundDiffs.get(key);
+      if (!snapshot) {
+        snapshot = svc.git.captureDiffAgainst(run.worktreePath, record.baseCommitSha);
+        roundDiffs.set(key, snapshot);
+      }
+      const { diffPatch, changedFiles } = await snapshot;
+      const promptBuilder = tag === 'astra' ? buildAstraAlgoAuditPrompts
+        : tag === 'claude' ? buildClaudeEngAuditPrompts : buildCarbonArchReviewPrompts;
+      prompts = promptBuilder({ instruction: run.instruction, plan, round: roundFor(node), diffPatch,
+        fileSnapshots: svc.git.readChangedFileSnapshots(run.worktreePath, changedFiles),
+        verificationOutput: verifications(node).map((item) => item.text).join('\n\n'), projectMemoryBlock: memory() });
+    }
+    const text = await turn(node, inPlan ? `stage1_plan_audit_${tag}` : `cross_review_${tag}`, prompts);
+    const raw = extractJsonObject<{
+      approved?: boolean; passed?: boolean; summary?: string; findings?: Partial<ReviewFinding>[];
+      complexityAndBoundsAnalysis?: string;
+    }>(text, {});
+    const approved = raw.approved ?? raw.passed;
+    const valid = typeof approved === 'boolean' && Array.isArray(raw.findings)
+      && raw.findings.every((item) => item && typeof item === 'object' && !Array.isArray(item));
+    const summary = typeof raw.summary === 'string' ? raw.summary : '审计未返回有效摘要。';
+    const findings = valid ? raw.findings!.map((item, index): ReviewFinding => ({
+      ...finding(`${node.id}-${run.nodeStates![node.id].attempt}-${index + 1}`,
+        typeof item.title === 'string' ? item.title : '审计发现',
+        typeof item.detail === 'string' ? item.detail : summary,
+        typeof item.file === 'string' ? item.file : '(review)'),
+      reviewer: tag === 'astra' ? 'astra_algo' : tag === 'claude' ? 'claude_eng' : 'carbon_arch',
+      severity: item.severity === 'major' || item.severity === 'minor' || item.severity === 'nit' ? item.severity : 'blocker',
+      category: item.category && findingCategories.has(item.category) ? item.category : 'correctness',
+      lineHint: typeof item.lineHint === 'string' ? item.lineHint : undefined,
+      suggestedFix: typeof item.suggestedFix === 'string' ? item.suggestedFix : summary,
+    })) : [];
+    if (!valid || (!approved && !findings.length)) findings.push(finding(`${node.id}-verdict`, '审计缺少有效放行结论', summary));
+    const binding = bindingFor(node);
+    const verdict: SingleReviewerReport = { workflowNodeId: node.id, workflowNodeTitle: node.title,
+      reviewerRole: role, modelDisplayName: svc.modelName(binding.modelSpecId), channelUsed: binding.channel,
+      approved: approved === true && !findings.some((item) => isBlocking(item)), summary, findings, rawText: text,
+      complexityAndBoundsAnalysis: typeof raw.complexityAndBoundsAnalysis === 'string' ? raw.complexityAndBoundsAnalysis : undefined };
+    emit(node, 'audit', summary);
+    return { verdict };
+  }
+
+  function bypass(node: WorkflowNode): Output {
+    const upstream = into(node.id)
+      .filter((edge) => edge.targetPort !== 'verdicts' && edge.targetPort !== 'tools')
+      .map((edge) => out[edge.source]).filter(Boolean);
+    const plan = upstream.find((value) => value.plan)?.plan;
+    const workspace = upstream.find((value) => value.workspace)?.workspace;
+    const task = upstream.find((value) => value.task)?.task;
+    return { done: true, plan, task, workspace, verify_log: verifications(node),
+      directive: upstream.find((value) => value.directive)?.directive };
+  }
+
+  function clear(ids: Iterable<string>, reworking: boolean) {
+    for (const id of ids) {
+      delete out[id];
+      delete runtime.commanderSteps[id];
+      const node = nodes.get(id)!;
+      state(node, { status: reworking ? 'reworking' : 'pending', summary: reworking ? '等待返工复审' : '' });
+    }
+  }
+
+  function wait(node: WorkflowNode, kind: NonNullable<WorkflowRuntime['waiting']>['kind'],
+    message: string, retryNodes?: string[]) {
+    runtime.waiting = { nodeId: node.id, kind, retryNodes };
+    run.status = kind === 'plan' ? 'waiting_plan_approval' : 'waiting_human_arbitration';
+    run.statusMessage = message;
+    finish(node, 'waiting', message);
+    svc.notify(node.title, message);
+  }
+
+  function planGate(node: WorkflowNode): Output | undefined {
+    const plan = planFor(node);
+    const reports = inputs(node, 'verdict') as SingleReviewerReport[];
+    const findings = reports.flatMap((report) => report.findings);
+    if (!reports.length) findings.push(finding(`${node.id}-no-review`, '没有可用方案评审结论', '至少启用一位已连线的方案审计员。'));
+    const strict = node.config.strictMajorBlock !== false;
+    const passed = !findings.some((item) => isBlocking(item, strict));
+    const attempt = runtime.attempts[node.id] = (runtime.attempts[node.id] ?? 0) + 1;
+    const astra = reports.find((report) => report.reviewerRole === 'auditor_algo_core') ?? reports[0];
+    const claude = reports.find((report) => report.reviewerRole === 'reviewer_claude');
+    (run.planAuditHistory ??= []).push({ iteration: attempt, astraApproved: astra?.approved ?? false,
+      astraSummary: astra?.summary ?? '', claudeApproved: claude?.approved ?? true, claudeSummary: claude?.summary ?? '',
+      claudeFindings: claude?.findings, carbonConfirmedReady: passed, carbonRevised: attempt > 1,
+      findings, consensusPassed: passed, timestamp: now(), workflowReports: reports });
+    run.plan = plan;
+    run.planConsensusPassed = passed;
+    if (!passed && attempt < (node.config.maxLoops ?? 3)) {
+      const upstream = walk(into(node.id).map((edge) => edge.source), false);
+      const planners = [...upstream].filter((id) => executionKind(nodes.get(id)!) === 'planner' && !nodes.get(id)?.bypassed);
+      if (planners.length) {
+        for (const id of planners) runtime.failedScopes[id] = findings;
+        const affected = walk(planners, true);
+        const redo = [...upstream].filter((id) => affected.has(id));
+        clear(redo, true);
+        finish(node, 'reworking', `第 ${attempt} 轮方案评审打回`);
+        return;
+      }
+    }
+    if (node.config.requireHumanApproval || !passed) {
+      wait(node, 'plan', passed ? '方案会审通过，等待人工确认。' : '方案会审仍有阻断项，等待人工确认或重新规划。');
+      return;
+    }
+    return { plan };
+  }
+
+  async function codeGate(node: WorkflowNode): Promise<Output | undefined> {
+    const record = activeRound();
+    const reports = inputs(node, 'verdict') as SingleReviewerReport[];
+    const logs = verifications(node);
+    const { changedFiles, diffPatch } = await svc.git.captureDiffAgainst(run.worktreePath, record.baseCommitSha);
+    const attempt = runtime.attempts[node.id] = (runtime.attempts[node.id] ?? 0) + 1;
+    let findings = reports.flatMap((report) => report.findings);
+    if (!reports.length) findings.push(finding(`${node.id}-no-review`, '没有可用代码评审结论', '至少启用一位已连线的净室审计员。'));
+    for (const log of logs.filter((item) => !item.passed && !item.skipped && !item.humanApproved)) {
+      findings.push(finding(`${node.id}-verify-${log.nodeId}`, '终端验证失败', log.text, '(verification)'));
+    }
+    const files = new Map<string, Set<string>>();
+    for (const report of reports) for (const item of report.findings) {
+      if (item.file.startsWith('(')) continue;
+      const key = item.file.replaceAll('\\', '/').replace(/^\.\//, '');
+      const reviewers = files.get(key) ?? new Set<string>();
+      reviewers.add(report.workflowNodeId!);
+      files.set(key, reviewers);
+    }
+    let conflictResolutionNote: string | undefined;
+    const primary = nodes.get(reports[0]?.workflowNodeId ?? '');
+    if (node.config.enableCrossRebuttal && primary && [...files.values()].some((set) => set.size > 1)) {
+      const text = await turn(primary, 'cross_rebuttal', buildCrossRebuttalPrompt(findings));
+      const result = extractJsonObject<{ conflictResolutionNote?: string; consolidatedFindings?: ReviewFinding[] }>(text, {});
+      conflictResolutionNote = typeof result.conflictResolutionNote === 'string' ? result.conflictResolutionNote : undefined;
+      if (Array.isArray(result.consolidatedFindings)) {
+        findings = findings.map((item) => {
+          const update = result.consolidatedFindings!.find((candidate) => candidate?.id === item.id);
+          return typeof update?.suggestedFix === 'string' ? { ...item, suggestedFix: update.suggestedFix } : item;
+        });
+      }
+    }
+    const blockingCount = findings.filter((item) => isBlocking(item, node.config.strictMajorBlock !== false)).length;
+    const verificationOutput = logs.map((item) => item.text).join('\n\n');
+    const entry: DualCrossReviewResult = { workflowGateId: node.id, workflowReports: reports,
+      attempt, timestamp: now(), changedFiles, diffPatch, verificationOutput,
+      carbonReport: projectReview(reports.find((report) => report.reviewerRole === 'reviewer_arch'), 'reviewer_arch'),
+      astraReport: projectReview(reports.find((report) => report.reviewerRole === 'auditor_algo_core'), 'auditor_algo_core'),
+      claudeReport: projectReview(reports.find((report) => report.reviewerRole === 'reviewer_claude'), 'reviewer_claude'),
+      consolidatedActionItems: findings, blockingCount, gatePassed: blockingCount === 0, conflictResolutionNote };
+    record.crossReviews.push(entry);
+    record.changedFiles = changedFiles;
+    record.diffPreview = diffPatch;
+    if (entry.gatePassed) return { workspace: await workspace(node), plan: planFor(node) };
+
+    const ancestors = walk(into(node.id).map((edge) => edge.source), false);
+    const writers = [...ancestors].filter((id) => isWorker(nodes.get(id)!) && !nodes.get(id)!.bypassed);
+    for (const id of writers) runtime.failedScopes[id] = findings;
+    const affected = walk(writers, true);
+    const retry = roundIds.filter((id) => (id === node.id || affected.has(id) || (ancestors.has(id) &&
+      ['shell_verify', 'reviewer'].includes(executionKind(nodes.get(id)!)))) && !deliveries.some((item) => item.id === id));
+    if (writers.length && attempt <= (node.config.maxReworkLoops ?? 3)) {
+      record.status = 'reworking';
+      clear(retry, true);
+      finish(node, 'reworking', `第 ${attempt} 轮审计打回 · ${blockingCount} 项阻断`);
+      return;
+    }
+    record.status = 'paused_escalation';
+    wait(node, 'code', `第 ${attempt} 轮审计仍有 ${blockingCount} 项阻断，等待人工裁决。`, retry);
+  }
+
+  async function workspace(node: WorkflowNode): Promise<Workspace> {
+    return { sha: (await runGit(['rev-parse', 'HEAD'], run.worktreePath)).trim(), verifications: verifications(node) };
+  }
+
+  async function postVerify(node: WorkflowNode, output: Output, cwd: string) {
+    const commands = node.config.postVerifyCommands;
+    if (!commands?.length) return;
+    const result = node.config.untrustedFromImport
+      ? { passed: false, skipped: true, combinedOutput: '外部后置校验命令尚未确认信任，已跳过执行。' }
+      : await runShellVerification(commands, cwd, 90_000, svc.signal);
+    const text = svc.scrub(result.combinedOutput).slice(0, 12000);
+    const report = { nodeId: node.id + '-post', passed: result.passed, skipped: result.skipped, text };
+    emit(node, 'command', text);
+    output.workspace ??= await workspace(node);
+    output.workspace.verifications.push(report);
+    output.verify_log = [...(output.verify_log ?? []), report];
+    if (!result.passed && !result.skipped) throw new Error(node.title + ' 后置校验失败：' + text);
+  }
+
+  async function checkScope(cwd: string, base: string, policy: ReturnType<typeof writePolicy>) {
+    if (policy.writable && !policy.allowedWritePrefixes?.length && !policy.blockedWritePrefixes?.length) return;
+    await runGit(['add', '-N', '.'], cwd);
+    const names = await runGit(['diff', '--no-renames', '--name-only', '-z', base], cwd);
+    for (const file of names.split('\0').filter(Boolean)) assertWriteAllowed(file, policy);
+  }
+
+  async function guardedWrite<T>(node: WorkflowNode, cwd: string, policy: ReturnType<typeof writePolicy>,
+    perform: (worktree: string) => Promise<T>): Promise<T> {
+    if (!policy.writable && !node.config.isolatedWorktree && !policy.allowedWritePrefixes?.length &&
+      !policy.blockedWritePrefixes?.length && !node.config.postVerifyCommands?.length) return perform(cwd);
+    const base = await svc.git.commitAll(cwd, 'chore: workflow node baseline');
+    const child = await svc.git.createChildWorktree(run.repoPath, run.id, 'node-' + crypto.randomUUID().slice(0, 8), base);
+    try {
+      const result = await perform(child.worktreePath);
+      await checkScope(child.worktreePath, base, policy);
+      svc.signal.throwIfAborted();
+      await svc.git.commitAll(child.worktreePath, 'feat: ' + node.title);
+      const merge = await svc.git.mergeBranchIntoWorktree(cwd, child.branchName, 'merge: ' + node.title);
+      if (merge.conflicted) {
+        await svc.git.resetWorktreeToSha(cwd, base);
+        throw new Error(merge.conflictSummary);
+      }
+      return result;
+    } finally {
+      await svc.git.removeChildWorktree(run.repoPath, child.worktreePath, child.branchName);
+    }
+  }
+  const attachedWorkers = (node: WorkflowNode) => from(node.id)
+    .filter((edge) => edge.sourcePort === 'directive' && used.has(edge.target))
+    .map((edge) => nodes.get(edge.target)!).filter((target) => executionKind(target) === 'coder' && !target.bypassed);
+  const writerFindings = (node: WorkflowNode) => runtime.failedScopes[node.id] ??
+    activeRound()?.crossReviews.at(-1)?.consolidatedActionItems.filter((item) => item.id.startsWith('steer-'));
+
+  async function command(node: WorkflowNode, reviewing = false): Promise<Output> {
+    const record = activeRound();
+    const workers = attachedWorkers(node);
+    const workerInfo = workers.map((worker) =>
+      `${worker.id} | ${worker.title} | 写入范围 ${worker.config.allowedWritePrefixes?.join(', ') || '工作树'}`).join('\n');
+    const step = runtime.commanderSteps[node.id] = (runtime.commanderSteps[node.id] ?? 0) + 1;
+    const { changedFiles } = await svc.git.captureDiffAgainst(run.worktreePath, record.baseCommitSha);
+    const prompts = buildSchemeBCommanderPrompts({ instruction: instructionFor(node), plan: planFor(node),
+      round: roundFor(node), dispatchHistory: record.commanderDispatches ?? [], currentDiffFiles: changedFiles,
+      reworkFindings: writerFindings(node), projectMemoryBlock: memory(),
+      enableDeepseekTool: delegates(node, run.worktreePath, false).size > 0,
+      deepseekToolHistory: record.autoChoreSummary ? [record.autoChoreSummary] : [] });
+    if (workers.length > 1) prompts.userPrompt +=
+      `\n\n已连接的执行节点（按 id 分配）：\n${workerInfo}\n可在 JSON 中添加 directives 对象，以节点 id 为键，为每位执行者独立指定任务。`;
+    const text = await withTools(node, 'scheme_b_neon_commander', prompts, { attachments: attachments() });
+    const decision = extractJsonObject<{ action?: string; summary?: string; directive?: string;
+      directives?: Record<string, string>; deepseekChoreTasks?: string[] }>(text, {});
+    const chores = Array.isArray(decision.deepseekChoreTasks) ? decision.deepseekChoreTasks.filter((item) => typeof item === 'string' && item.trim()) : [];
+    if (decision.action === 'trigger_deepseek_chore' && !chores.length && decision.directive) chores.push(decision.directive);
+    const delegate = delegates(node, run.worktreePath, false).values().next().value;
+    if (delegate && chores.length) await delegate({ task: chores.join('\n'), readOnly: true });
+    if (decision.action === 'approve_round' && reviewing) {
+      const entry = record.commanderDispatches?.at(-1);
+      if (entry) entry.approvedByCommander = true;
+      delete runtime.commanderSteps[node.id];
+      return { ...out[node.id], done: true, workspace: await workspace(node) };
+    }
+    const directive = decision.directive?.trim() || decision.summary || roundFor(node).objective;
+    if (workers.length === 0 && from(node.id).some((edge) => edge.sourcePort === 'workspace')) {
+      const policy = writePolicy(node, true);
+      const result = await guardedWrite(node, run.worktreePath, policy, (cwd) => withTools(node, 'single_direct_exec', buildSingleDirectExecPrompts({
+        instruction: instructionFor(node), plan: planFor(node), round: roundFor(node), targetSlot: 'executor_lead',
+        reworkFindings: writerFindings(node), projectMemoryBlock: memory(),
+      }), { ...policy, cwd, attachments: attachments() }));
+      record.directExecSummary = result;
+      await svc.git.commitAll(run.worktreePath, `feat: ${node.title}`);
+    }
+    (record.commanderDispatches ??= []).push({ step, neonDirective: directive, solSummary: '', approvedByCommander: false,
+      workflowNodeId: node.id });
+    emit(node, 'command', directive);
+    return { directive, workerDirectives: decision.directives, plan: planFor(node), workspace: await workspace(node),
+      done: workers.length ? undefined : true };
+  }
+
+  async function coder(node: WorkflowNode, cwd: string, record: RoundExecutionRecord) {
+    const plan = planFor(node);
+    const round = roundFor(node);
+    const commands = into(node.id).filter((edge) => edge.targetPort === 'directive').flatMap((edge) => {
+      const directive = out[edge.source]?.workerDirectives?.[node.id] ?? out[edge.source]?.directive;
+      return typeof directive === 'string' && directive ? [directive] : [];
+    });
+    const rework = writerFindings(node);
+    const settings = { instruction: instructionFor(node), plan, round, projectMemoryBlock: memory(),
+      enableDeepseekTool: delegates(node, cwd, true).size > 0 };
+    const prompts = commands.length ? buildSchemeBSolWorkerPrompts({
+      ...settings, neonDirective: [...commands, ...(rework?.length
+        ? ['强制整改清单\n' + rework.map((item) => `${item.file}: ${item.suggestedFix}`).join('\n')] : [])].join('\n'),
+    }) : buildSingleDirectExecPrompts({ ...settings,
+      targetSlot: slotFor(node) === 'executor_lead' ? 'executor_lead' : 'backend_builder', reworkFindings: rework });
+    const policy = writePolicy(node, true);
+    const prefixes = policy.allowedWritePrefixes;
+    if (prefixes) prompts.userPrompt += `\n仅允许修改这些工作区路径：${prefixes.join(', ')}。`;
+    const before = (await runGit(['rev-parse', 'HEAD'], cwd)).trim();
+    const summary = await withTools(node, commands.length ? 'scheme_b_sol_worker' : 'single_direct_exec', prompts, {
+      cwd, ...policy, attachments: attachments(),
+    });
+    const output: Output = { workspace: await workspace(node), plan };
+    await postVerify(node, output, cwd);
+    await checkScope(cwd, before, policy);
+    svc.signal.throwIfAborted();
+    await svc.git.commitAll(cwd, `feat: ${node.title}`);
+    for (const edge of into(node.id).filter((edge) => edge.targetPort === 'directive')) {
+      const dispatch = record.commanderDispatches?.findLast((entry) => entry.workflowNodeId === edge.source);
+      if (dispatch) dispatch.solSummary = [dispatch.solSummary, `${node.title}: ${summary}`].filter(Boolean).join('\n');
+    }
+    record.directExecSummary = [record.directExecSummary, `${node.title}: ${summary}`].filter(Boolean).join('\n').slice(0, 12_000);
+    return { summary, output };
+  }
+
+  async function executeCoders(batch: WorkflowNode[]) {
+    const base = await svc.git.commitAll(run.worktreePath, 'chore: workflow writer baseline');
+    const childWorktrees: Array<{ branchName: string; worktreePath: string }> = [];
+    const settled = await Promise.allSettled(batch.map(async (node, index) => {
+      start(node);
+      const useChild = batch.length > 1 || node.config.isolatedWorktree || node.config.allowedWritePrefixes?.length || node.config.blockedWritePrefixes?.length || node.config.writable === false;
+      const child = useChild && await svc.git.createChildWorktree(run.repoPath, run.id, `graph-${index}`, base);
+      if (child) childWorktrees.push(child);
+      try {
+        const { summary, output } = await coder(node, child ? child.worktreePath : run.worktreePath, activeRound());
+        return { node, child, summary, output };
+      } catch (error) {
+        finish(node, svc.signal.aborted ? 'pending' : 'failed', String(error));
+        throw error;
+      }
+    }));
+    try {
+      for (const result of settled) if (result.status === 'rejected') throw result.reason;
+      const outputs = settled.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+      for (const { child, node } of outputs) {
+        if (!child) continue;
+        svc.signal.throwIfAborted();
+        const merge = await svc.git.mergeBranchIntoWorktree(run.worktreePath, child.branchName, `merge: ${node.title}`);
+        if (merge.conflicted) throw new Error(`「${node.title}」的并行改动发生冲突：${merge.conflictSummary}`);
+      }
+      svc.signal.throwIfAborted();
+      for (const { node, summary, output } of outputs) {
+        output.workspace!.sha = (await runGit(['rev-parse', 'HEAD'], run.worktreePath)).trim();
+        out[node.id] = output;
+        finish(node, 'passed', summary);
+      }
+    } catch (error) {
+      // Discard a partially integrated batch. The user repository and earlier checkpoints are outside this worktree.
+      await svc.git.resetWorktreeToSha(run.worktreePath, base);
+      for (const node of batch) {
+        delete out[node.id];
+        if (run.nodeStates![node.id]?.status !== 'failed') finish(node, svc.signal.aborted ? 'pending' : 'failed', String(error));
+      }
+      throw error;
+    } finally {
+      await Promise.allSettled(childWorktrees.map((child) =>
+        svc.git.removeChildWorktree(run.repoPath, child.worktreePath, child.branchName)));
+    }
+  }
+
+  async function ordinary(node: WorkflowNode) {
+    svc.signal.throwIfAborted();
+    if (node.bypassed) {
+      out[node.id] = bypass(node);
+      finish(node, 'bypassed', '上游数据已直通');
+      return;
+    }
+    if (executionKind(node) === 'tool_agent') {
+      out[node.id] = { tool_bus: node.id };
+      return;
+    }
+    start(node);
+    try {
+      let output: Output | undefined;
+      if (executionKind(node) === 'task_input') output = { task: run.instruction };
+      if (executionKind(node) === 'planner') {
+        const revision = runtime.failedScopes[node.id];
+        output = await planner(node, revision && run.plan ? { plan: run.plan, findings: revision } : undefined);
+      }
+      if (executionKind(node) === 'advisor') {
+        const context = Object.fromEntries(into(node.id).filter((edge) => edge.targetPort !== 'tools').map((edge) =>
+          [edge.targetPort, inputs(node, edge.targetPort === 'verdicts' ? 'verdict' : edge.targetPort as keyof Output)]));
+        const policy = writePolicy(node, false);
+        output = await guardedWrite(node, run.worktreePath, policy, async (cwd) => {
+          const analysis = await withTools(node, 'custom_agent_advisor', { systemPrompt: '分析输入材料，输出可供下游执行的建议。',
+            userPrompt: JSON.stringify(context) }, { ...policy, cwd });
+          const plan = { ...planFor(node), summary: analysis };
+          const result: Output = { directive: analysis, task: analysis, plan };
+          await postVerify(node, result, cwd);
+          return result;
+        });
+      }
+      if (executionKind(node) === 'reviewer') output = await reviewer(node);
+      if (executionKind(node) === 'plan_consensus_gate') output = planGate(node);
+      if (executionKind(node) === 'commander') output = await command(node);
+      if (executionKind(node) === 'shell_verify') {
+        const blocked = node.config.untrustedFromImport && node.config.commands?.length;
+        const commands = blocked ? [] : [...(node.config.commands ?? []),
+          ...(node.config.usePlanVerificationCommands ? roundFor(node).verificationCommands : [])];
+        const result = blocked ? { passed: false, skipped: true, combinedOutput: '外部导入的终端命令尚未确认信任，已跳过执行。' }
+          : await runShellVerification([...new Set(commands)], run.worktreePath, 90_000, svc.signal);
+        const text = svc.scrub(result.combinedOutput).slice(0, 12_000);
+        const report = { nodeId: node.id, passed: result.passed, skipped: result.skipped, text };
+        const current = await workspace(node);
+        current.verifications.push(report);
+        output = { workspace: current, verify_log: [report], plan: planFor(node) };
+        emit(node, 'command', text);
+      }
+      if (executionKind(node) === 'code_consensus_gate') output = await codeGate(node);
+      svc.signal.throwIfAborted();
+      if (!output) return;
+      if (executionKind(node) !== 'advisor' && !(executionKind(node) === 'commander' && !output.done)) await postVerify(node, output, run.worktreePath);
+      out[node.id] = output;
+      const report = output.verdict;
+      const logs = output.verify_log;
+      finish(node, report?.approved === false || logs?.some(log => !log.passed && !log.skipped) ? 'failed'
+        : logs?.some(log => log.skipped) ? 'skipped' : 'passed',
+        report?.summary ?? logs?.map((log) => log.text).join('\n') ?? output.plan?.summary
+        ?? output.directive ?? '节点已完成');
+    } catch (error) {
+      finish(node, svc.signal.aborted ? 'pending' : 'failed', String(error));
+      throw error;
+    }
+  }
+
+  function accepts(edge: WorkflowGraph['edges'][number]): boolean {
+    const source = out[edge.source];
+    return Boolean(source && (edge.sourcePort !== 'workspace' || source.done !== undefined
+      || !runtime.commanderSteps[edge.source]));
+  }
+
+  async function schedule(phase: WorkflowNode[]): Promise<boolean> {
+    while (true) {
+      svc.signal.throwIfAborted();
+      if (runtime.waiting) return false;
+      const commander = phase.find((node) => executionKind(node) === 'commander' && out[node.id] && !out[node.id].done
+        && attachedWorkers(node).every((worker) => out[worker.id]));
+      const ready = commander ? [] : phase.filter((node) => !out[node.id] && into(node.id).every(accepts));
+      if (ready.length) {
+        // Re-evaluate gate dependencies after every gate because it may invalidate an upstream branch.
+        const safe = ready.filter((node) => ['task_input', 'tool_agent', 'reviewer', 'planner'].includes(executionKind(node)));
+        const activeCoders = ready.filter((node) => executionKind(node) === 'coder' && !node.bypassed);
+        const nonEditors = activeCoders.filter((node) => into(node.id).some((edge) =>
+          edge.targetPort === 'directive' && !nodes.get(edge.source)?.bypassed &&
+          out[edge.source]?.done && !out[edge.source]?.directive));
+        const coders = activeCoders.filter((node) => !nonEditors.includes(node));
+        if (safe.length) {
+          if (safe.some((node) => executionKind(node) === 'reviewer' && !node.bypassed && !planIds.has(node.id))) {
+            run.status = 'cross_reviewing';
+            run.statusMessage = '已连线的审计节点正在并行净室复核…';
+            activeRound().status = 'cross_reviewing';
+          }
+          const results = await Promise.allSettled(safe.map(ordinary));
+          for (const item of results) if (item.status === 'rejected') throw item.reason;
+          continue;
+        }
+        if (nonEditors.length) {
+          for (const node of nonEditors) { out[node.id] = bypass(node); finish(node, 'bypassed', '上游指挥已结束'); }
+          continue;
+        }
+        if (coders.length) {
+          run.status = 'executing_round';
+          run.statusMessage = activeRound().status === 'reworking' ? '正在执行审计返工…' : '正在执行编码节点…';
+          await executeCoders(coders);
+          continue;
+        }
+        await ordinary(ready[0]);
+        continue;
+      }
+      if (commander) {
+        if (runtime.commanderSteps[commander.id] >= (commander.config.maxSteps ?? 4)) {
+          out[commander.id].done = true;
+          await postVerify(commander, out[commander.id], run.worktreePath);
+          delete runtime.commanderSteps[commander.id];
+          finish(commander, 'passed', '已完成配置的指挥步数');
+          continue;
+        }
+        start(commander);
+        try {
+          const next = await command(commander, true);
+          if (!next.done) {
+            const affected = walk(attachedWorkers(commander).map((node) => node.id), true);
+            clear(roundIds.filter((id) => affected.has(id)), false);
+          }
+          if (next.done) await postVerify(commander, next, run.worktreePath);
+          out[commander.id] = next;
+          finish(commander, 'passed', next.done ? '指挥官确认施工完成' : next.directive ?? '已派发子工单');
+        } catch (error) {
+          finish(commander, svc.signal.aborted ? 'pending' : 'failed', String(error));
+          throw error;
+        }
+        continue;
+      }
+      const incomplete = phase.find((node) => !out[node.id]);
+      if (incomplete) throw new Error(`「${incomplete.title}」的上游节点没有产出可执行数据。`);
+      return true;
+    }
+  }
+
+  async function resumeDecision() {
+    const waiting = runtime.waiting;
+    if (!waiting || !runtime.decision) return;
+    const node = nodes.get(waiting.nodeId)!;
+    const approve = runtime.decision === 'approve';
+    const guidance = runtime.guidance;
+    runtime.waiting = undefined;
+    runtime.decision = undefined;
+    runtime.guidance = undefined;
+    if (approve) {
+      if (waiting.kind === 'plan') out[node.id] = { plan: planFor(node) };
+      if (waiting.kind === 'code') {
+        const approvedWorkspace = await workspace(node);
+        approvedWorkspace.verifications = approvedWorkspace.verifications.map((item) => ({
+          ...item, humanApproved: !item.passed || item.humanApproved,
+        }));
+        out[node.id] = { workspace: approvedWorkspace, plan: planFor(node) };
+      }
+      if (waiting.kind === 'code' || waiting.kind === 'plan') await postVerify(node, out[node.id], run.worktreePath);
+      if (waiting.kind === 'verify') (runtime.finalForced ??= []).push('verify');
+      if (waiting.kind === 'final') {
+        (runtime.finalForced ??= []).push(node.id);
+        out[node.id] = { done: true };
+      }
+      finish(node, waiting.kind === 'verify' ? 'waived' : 'passed', '人工确认放行');
+    } else {
+      if (guidance) run.userPlanFeedback = [run.userPlanFeedback, guidance].filter(Boolean).join('\n');
+      const retry = waiting.retryNodes ?? [node.id];
+      for (const id of retry) if (guidance && isWorker(nodes.get(id)!)) {
+        (runtime.failedScopes[id] ??= []).push(finding(`human-${id}`, '人工补充整改', guidance, '(human-directive)'));
+      }
+      clear(retry, true);
+    }
+  }
+
+  await resumeDecision();
+  if (!await schedule(preNodes)) return;
+  if (!run.rounds.length) {
+    const finalPlan = [...preNodes].reverse().find((node) => executionKind(node) === 'plan_consensus_gate' && out[node.id]?.plan);
+    run.plan = finalPlan ? out[finalPlan.id].plan : run.plan ?? defaultPlan;
+    if (!run.plan) run.plan = defaultPlan;
+    run.plan.rounds = run.plan.rounds.map((round, index) => ({ ...round, roundIndex: index + 1 }));
+    run.rounds = run.plan.rounds.map((round) => ({ roundIndex: round.roundIndex,
+      title: round.title, status: 'pending', baseCommitSha: run.baselineSha, crossReviews: [] }));
+    svc.publish(run);
+  }
+  while (true) {
+    while (run.currentRoundIndex < run.rounds.length) {
+      svc.signal.throwIfAborted();
+      const record = activeRound();
+      if (runtime.roundIndex !== run.currentRoundIndex) {
+        resetRound(runtime, roundIds, run.currentRoundIndex);
+        for (const id of roundIds) state(nodes.get(id)!, { status: 'pending', summary: '' });
+        record.baseCommitSha = await svc.git.commitAll(run.worktreePath, `chore: workflow round ${record.roundIndex} baseline`);
+      }
+      run.status = 'executing_round';
+      run.statusMessage = `${record.title} · 正在执行节点工作流…`;
+      if (record.status === 'pending') record.status = 'executing';
+      svc.publish(run);
+      if (!await schedule(roundNodes)) return;
+      const checks = deliveries.flatMap(verifications);
+      const failed = checks.filter(item => !item.passed && !item.skipped && !item.humanApproved);
+      const missing = deliveries.filter(node => {
+        const logs = verifications(node);
+        return !logs.length || logs.some(item => item.skipped);
+      });
+      const waived = runtime.finalForced?.includes('verify') || checks.some(item => item.humanApproved);
+      record.verificationStatus = waived ? 'waived' : failed.length ? 'failed' : missing.length ? 'skipped' : 'passed';
+      record.verificationSummary = [...new Set(checks.filter(item => !item.passed).map(item => item.text))].join('\n').slice(0, 2000)
+        || (missing.length ? '本轮没有可用的终端验证记录。' : '终端校验通过。');
+      if (!runtime.finalForced?.includes('verify') && (failed.length || missing.some(node => node.config.requireVerification))) {
+        const sources = checks.filter(item => !item.passed && !item.humanApproved)
+          .map(item => item.nodeId).filter(id => nodes.get(id)?.kind === 'shell_verify');
+        const retry = [...walk(sources, true)].filter(id => roundIds.includes(id));
+        const target = nodes.get(sources[0]) ?? missing[0] ?? deliveries[0];
+        wait(target, 'verify', failed.length ? '终端校验失败，等待重试或人工豁免。' : '缺少有效验证记录，等待人工豁免或调整工作流。', retry);
+        return;
+      }
+      const sha = await svc.git.commitAll(run.worktreePath, `feat: workflow round ${record.roundIndex}`);
+      record.status = 'passed';
+      record.latestCommitSha = sha;
+      run.checkpoints.push({ stageKey: `round_${record.roundIndex}_done`, label: `第 ${record.roundIndex} 轮工作流快照`,
+        gitSha: sha, roundIndex: record.roundIndex, timestamp: now() });
+      run.currentRoundIndex++;
+      svc.publish(run);
+    }
+    const { diffPatch, changedFiles } = await svc.git.captureDiffAgainst(run.worktreePath, run.baselineSha);
+    run.finalDiffPatch = diffPatch;
+    run.finalChangedFiles = changedFiles;
+    for (const node of deliveries) {
+      if (out[node.id]?.done) continue;
+      svc.signal.throwIfAborted();
+      if (node.bypassed) { out[node.id] = { done: true }; finish(node, 'bypassed', '已跳过终审'); continue; }
+      run.status = 'final_auditing';
+      run.statusMessage = `${node.title}正在准备交付…`;
+      start(node);
+      try {
+        if (node.config.enableFinalAudit) {
+          const text = await turn(node, 'final_audit_astra', buildFinalAstraAuditPrompts({
+            instruction: run.instruction, plan: run.plan!, fullDiffPatch: diffPatch, projectMemoryBlock: memory(),
+          }));
+          const raw = extractJsonObject<Partial<FinalAuditReport>>(text, {});
+          run.finalAudit = { timestamp: now(), auditorModel: svc.modelName(bindingFor(node).modelSpecId),
+            passed: raw.passed === true, executiveSummary: raw.executiveSummary || text.slice(0, 1300),
+            algorithmicComplexityVerdict: raw.algorithmicComplexityVerdict || '',
+            securityAndConcurrencyVerdict: raw.securityAndConcurrencyVerdict || '', residualRisks: raw.residualRisks || [] };
+          if (!run.finalAudit.passed) {
+            wait(node, 'final', '终局签发未通过，等待重新审核或人工裁决。');
+            return;
+          }
+        }
+        const delivered: Output = { done: true };
+        await postVerify(node, delivered, run.worktreePath);
+        out[node.id] = delivered;
+        finish(node, 'passed', run.finalAudit?.executiveSummary ?? `已汇总 ${changedFiles.length} 个变更文件`);
+      } catch (error) {
+        finish(node, svc.signal.aborted ? 'pending' : 'failed', String(error));
+        throw error;
+      }
+    }
+    if (deliveries.some((node) => !node.bypassed && !node.config.untrustedFromImport && node.config.postVerifyCommands?.length)) {
+      await svc.git.commitAll(run.worktreePath, 'chore: record delivery verification');
+      const final = await svc.git.captureDiffAgainst(run.worktreePath, run.baselineSha);
+      run.finalDiffPatch = final.diffPatch;
+      run.finalChangedFiles = final.changedFiles;
+    }
+    if (svc.hasQueuedMessages() && await svc.dequeue()) { run = svc.read(); run.workflowRuntime = runtime; continue; }
+    const fileCount = run.finalChangedFiles?.length ?? 0;
+    run.status = fileCount ? 'ready_to_merge' : 'completed_merged';
+    run.statusMessage = fileCount ? `节点工作流完成，${fileCount} 个变更文件待合并。` : '节点工作流完成，工作区无文件变更。';
+    run.activeStageSlot = undefined;
+    run.activeNodeIds = [];
+    svc.publish(run);
+    if (fileCount && run.rounds.every(record => record.verificationStatus === 'passed')
+      && deliveries.every((node) => !node.bypassed && node.config.autoMergeOnPass)) {
+      await svc.merge();
+      run = svc.read();
+    }
+    if (svc.hasQueuedMessages() && await svc.dequeue()) { run = svc.read(); run.workflowRuntime = runtime; continue; }
+    svc.notify('节点工作流已完成', run.statusMessage);
+    return;
+  }
+}

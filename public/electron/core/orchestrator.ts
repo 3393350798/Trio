@@ -1,0 +1,3150 @@
+import { normalizeArchitecturePlan } from './architecturePlan.ts';
+import { assertRunnableWorkflow, executeWorkflowGraphRun, restartWorkflowExecution } from './graphEngine.ts';
+import { buildGraphFromLegacyConfig, normalizeWorkflowGraph, type WorkflowGraph } from './workflowGraph.ts';
+import { activeCodeReviewSlots, codeReviewLabel } from './stageConfig.ts';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { runCleanRoomDualCrossReview } from './crossReview.ts';
+import type { HubDatabase } from './db.ts';
+import {
+  applyStageConfigPatch,
+  countEnabledStages,
+  normalizeStageConfig,
+  STAGE_PRESETS,
+} from './defaults.ts';
+import { invokeRoleAgent, type DeepseekToolFactory, type RoleTurnOptions, type RoleUsageObserver } from './drivers/index.ts';
+import { assertWriteAllowed, resolveSafePath } from './drivers/sandboxTools.ts';
+import { aggregateRunUsage } from './drivers/usage.ts';
+import { type GitWorktreeManager, MainMergeConflict, runGit, runShellVerification } from './gitWorktree.ts';
+import { extractJsonObject } from './jsonExtract.ts';
+import {
+  buildDeepseekAutoChorePrompts,
+  buildFinalAstraAuditPrompts,
+  buildPlannerPrompts,
+  buildSingleDirectExecPrompts,
+  buildStage1PlanAuditPrompts,
+  buildStage1PlanRevisionPrompts,
+} from './prompts.ts';
+import { buildProjectMemoryPromptBlock } from './repoMemory.ts';
+import {
+  exportSopToSkillMarkdown,
+  matchAuthorizedSop,
+  parseSkillMarkdownToSop,
+  recordRunAndCheckSopTrigger,
+  secretVault,
+  synthesizeSopFromRun,
+} from './sopEngine.ts';
+import { executeTopologyARound } from './topologyA.ts';
+import { executeTopologyBRound } from './topologyB.ts';
+import type {
+  ArchitecturePlan,
+  AutomationSwitches,
+  FinalAuditReport,
+  ImageAttachment,
+  MidRunSendMode,
+  PlanAuditIteration,
+  PrBundleResult,
+  QueuedUserMessage,
+  ReviewFinding,
+  RoleBinding,
+  RoleSlotId,
+  RoundSpec,
+  RunStatus,
+  SessionStageConfig,
+  SopPhaseStep,
+  SopPlaybook,
+  TaskRun,
+  TelemetryEvent,
+  WorkflowTopology,
+} from './types.ts';
+
+const execFileAsync = promisify(execFile);
+
+const FOLLOW_UP_STATUSES = new Set<RunStatus>([
+  'ready_to_merge', 'completed_merged', 'reverted', 'paused', 'failed', 'cancelled',
+]);
+
+class BudgetExceededError extends Error {
+  readonly limit: number;
+  constructor(limit: number) {
+    super(`已触发单任务调用预算熔断上限 (${limit} 次)，防止异常循环消耗配额；可调高上限后点击继续`);
+    this.name = 'BudgetExceededError';
+    this.limit = limit;
+  }
+}
+
+const STUB_PLACEHOLDER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: 'TODO: implement', regex: /TODO\s*[:：]?\s*implement/i },
+  { label: 'FIXME', regex: /\bFIXME\b/ },
+  { label: 'Not implemented error', regex: /throw\s+new\s+Error\s*\(\s*['"`]Not implemented/i },
+  { label: 'pass # TODO', regex: /\bpass\s*#\s*TODO/i },
+  { label: 'unimplemented!()', regex: /\b(?:unimplemented|todo)!\s*\(/ },
+];
+
+export class ControlPlaneOrchestrator extends EventEmitter {
+  private db: HubDatabase;
+  private gitMgr: GitWorktreeManager;
+  private agyBridgeScriptPath: string;
+  private activeAborts = new Map<string, AbortController>();
+  private readonly pipelineStops = new Map<string, Promise<void>>();
+  private readonly pendingQueues = new Map<string, QueuedUserMessage[]>();
+  private readonly steeringRunIds = new Set<string>();
+  private readonly pendingSteers = new Map<string, QueuedUserMessage[]>();
+  private readonly startingFollowUps = new Set<string>();
+  private readonly mergingRepos = new Set<string>();
+  private readonly editingSandboxes = new Set<string>();
+
+  listRemoteRuns(statuses?: RunStatus[], limit = 5): TaskRun[] {
+    return this.db.listRuns(limit, statuses);
+  }
+
+  getRemoteRun(runId: string): TaskRun | null {
+    return this.db.getRun(runId);
+  }
+
+  constructor(opts: {
+    db: HubDatabase;
+    gitMgr: GitWorktreeManager;
+    agyBridgeScriptPath: string;
+  }) {
+    super();
+    this.db = opts.db;
+    this.gitMgr = opts.gitMgr;
+    this.agyBridgeScriptPath = opts.agyBridgeScriptPath;
+  }
+
+  private broadcastRun(run: TaskRun): void {
+    run.instruction = secretVault.scrubText(run.id, run.instruction);
+    run.statusMessage = secretVault.scrubText(run.id, run.statusMessage);
+    if (run.errorMessage) {
+      run.errorMessage = secretVault.scrubText(run.id, run.errorMessage);
+    }
+    const persisted = this.db.getRun(run.id);
+    const persistedUsage = persisted?.usageMetrics;
+    if ((persistedUsage?.stages?.length ?? 0) > (run.usageMetrics?.stages?.length ?? 0)) {
+      run.usageMetrics = persistedUsage;
+    }
+    if ((persisted?.maskedSecretsCount ?? 0) > (run.maskedSecretsCount ?? 0)) {
+      run.maskedSecretsCount = persisted?.maskedSecretsCount;
+    }
+    if ((persisted?.agentCallCount ?? 0) > (run.agentCallCount ?? 0)) {
+      run.agentCallCount = persisted?.agentCallCount;
+      run.callsBySlot = persisted?.callsBySlot;
+    }
+    run.pendingQueue = [...this.getRunQueue(run.id)];
+    this.db.upsertRun(run);
+    this.emit('run_updated', run);
+  }
+
+  private getRunQueue(runId: string): QueuedUserMessage[] {
+    const cached = this.pendingQueues.get(runId);
+    if (cached) return cached;
+    const queue = this.db.getRun(runId)?.pendingQueue ?? [];
+    this.pendingQueues.set(runId, queue);
+    return queue;
+  }
+
+  private setRunQueue(runId: string, nextQueue: QueuedUserMessage[]): void {
+    this.pendingQueues.set(runId, nextQueue);
+  }
+
+  cleanupRunState(runId: string): void {
+    this.activeAborts.get(runId)?.abort();
+    this.pendingQueues.delete(runId);
+    this.steeringRunIds.delete(runId);
+    this.pendingSteers.delete(runId);
+    secretVault.clearRun(runId);
+  }
+
+  private emitTelemetry(
+    run: TaskRun,
+    slotId: RoleSlotId | undefined,
+    kind: TelemetryEvent['kind'],
+    title: string,
+    content: string,
+    nodeModelName?: string,
+  ): void {
+    const modelName = nodeModelName ?? (
+      slotId && run.roleBindings[slotId]
+        ? this.db.resolveModelSpec(run.roleBindings[slotId].modelSpecId).displayName
+        : undefined);
+    const safeTitle = secretVault.scrubText(run.id, title);
+    const safeContent = secretVault.scrubText(run.id, content).slice(0, 12_000);
+    const saved = this.db.appendEvent({
+      runId: run.id,
+      timestamp: new Date().toISOString(),
+      slotId,
+      modelName,
+      kind,
+      title: safeTitle,
+      content: safeContent,
+    });
+    this.emit('telemetry', saved);
+  }
+
+  async createAndStartRun(params: {
+    instruction: string;
+    repoPath?: string;
+    topology: WorkflowTopology;
+    roleBindings: Record<RoleSlotId, RoleBinding>;
+    switches: AutomationSwitches;
+    stageConfig?: Partial<SessionStageConfig>;
+    explicitSopId?: string;
+    attachments?: ImageAttachment[];
+    pinnedFiles?: string[];
+    workflowGraph?: WorkflowGraph;
+  }): Promise<TaskRun> {
+    const workflowGraph = params.workflowGraph ? normalizeWorkflowGraph(params.workflowGraph) : undefined;
+    if (workflowGraph) {
+      const local = this.db.getAllModels().filter(model => model.vendor === 'local');
+      assertRunnableWorkflow(workflowGraph, new Set(local.map(model => model.id)));
+    }
+    const runId = crypto.randomUUID();
+    const rawInstruction = params.instruction.trim();
+    const { maskedText, secretCount } = secretVault.extractAndMask(runId, rawInstruction);
+
+    const hasExplicitRepo = Boolean(params.repoPath && params.repoPath.trim());
+    const effectiveRepoPath = hasExplicitRepo
+      ? params.repoPath!.trim()
+      : this.gitMgr.getOpsWorkspacePath();
+
+    const sandbox = await this.gitMgr.createRunSandbox(effectiveRepoPath, runId);
+
+    const effectiveStageConfig = normalizeStageConfig(params.stageConfig, params.switches);
+    const effectiveSwitches: AutomationSwitches = {
+      ...params.switches,
+    };
+
+    // Determine whether this run matches an authorized DeepSeek SOP
+    const autoSopEnabled = effectiveSwitches.enableAutoSopRouting !== false;
+    let matchedSop: SopPlaybook | null = null;
+    if (!workflowGraph && params.explicitSopId) {
+      matchedSop = this.db.getSopPlaybook(params.explicitSopId);
+    } else if (!workflowGraph && autoSopEnabled) {
+      matchedSop = matchAuthorizedSop(this.db, maskedText);
+    }
+
+    // Remember user's preferred defaults (preserve existing lastRepoPath if ops run had blank repo)
+    this.db.saveConfig({
+      ...(hasExplicitRepo ? { lastRepoPath: effectiveRepoPath } : {}),
+      defaultTopology: params.topology,
+      defaultRoleBindings: params.roleBindings,
+      defaultSwitches: effectiveSwitches,
+      ...(params.stageConfig ? { defaultStageConfig: effectiveStageConfig } : {}),
+    });
+
+    const stageLabel =
+      effectiveStageConfig.presetId !== 'custom'
+        ? STAGE_PRESETS[effectiveStageConfig.presetId].name
+        : `自定义 ${countEnabledStages(effectiveStageConfig)} 步`;
+
+    const now = new Date().toISOString();
+    const run: TaskRun = {
+      id: runId,
+      createdAt: now,
+      updatedAt: now,
+      instruction: maskedText,
+      repoPath: effectiveRepoPath,
+      sourceBranch: sandbox.sourceBranch,
+      integrationBranch: sandbox.integrationBranch,
+      worktreePath: sandbox.worktreePath,
+      baselineSha: sandbox.baselineSha,
+      topology: params.topology,
+      status: 'queued',
+      statusMessage: workflowGraph ? `准备执行工作流「${workflowGraph.name}」…` : matchedSop
+        ? `命中已授权 SOP「${matchedSop.name} (v${matchedSop.version})」，直派 DeepSeek 执行...`
+        : effectiveStageConfig.enablePlanning
+          ? '已创建隔离 Git Worktree 沙箱，准备启动 Stage 1 顶层方案设计...'
+          : `已创建隔离 Git Worktree 沙箱，按【${stageLabel}】配置跳过规划直接执行...`,
+      roleBindings: structuredClone(params.roleBindings),
+      switches: effectiveSwitches,
+      stageConfig: effectiveStageConfig,
+      currentRoundIndex: 0,
+      rounds: [],
+      checkpoints: [
+        {
+          stageKey: 'baseline',
+          label: '仓库初始基线快照',
+          gitSha: sandbox.baselineSha,
+          timestamp: now,
+        },
+      ],
+      attachments: params.attachments?.length ? params.attachments : undefined,
+      pinnedFiles: params.pinnedFiles?.length ? params.pinnedFiles : undefined,
+      followUps: [],
+      pendingQueue: [],
+      executionMode: workflowGraph ? 'workflow_graph' : matchedSop ? 'deepseek_sop' : 'standard',
+      workflowGraph: workflowGraph ?? buildGraphFromLegacyConfig(effectiveStageConfig, params.topology, params.roleBindings, effectiveSwitches),
+      matchedSopId: matchedSop?.id,
+      matchedSopName: matchedSop?.name,
+      maskedSecretsCount: secretCount > 0 ? secretCount : undefined,
+      agentCallCount: 0,
+      callsBySlot: {},
+    };
+
+    this.broadcastRun(run);
+
+    if (secretCount > 0) {
+      this.emitTelemetry(
+        run,
+        undefined,
+        'phase',
+        `🔒 凭据保险箱已脱敏 ${secretCount} 项敏感密码/密钥（仅在底层执行器内存注入）`,
+        `已自动将原始敏感凭据替换为 $HUB_SECRET_1..${secretCount}，不会写入 SQLite 或任何日志文本。`,
+      );
+    }
+
+    if (matchedSop) {
+      this.emitTelemetry(
+        run,
+        'auto_chore',
+        'phase',
+        `⚡ 命中已授权 SOP：${matchedSop.name} (v${matchedSop.version})`,
+        `已跳过重型架构规划，自动路由至 DeepSeek SOP 执行管线（共 ${matchedSop.steps.length} 步，高危/不可逆步骤将强制经过 Astra 前置审计门禁）。`,
+      );
+    } else {
+      this.emitTelemetry(
+        run,
+        undefined,
+        'phase',
+        '任务沙箱已就绪',
+        `源分支: ${run.sourceBranch} (${run.baselineSha.slice(0, 8)}) → 隔离分支: ${run.integrationBranch}\n拓扑模式: ${
+          run.topology === 'scheme_a'
+            ? '方案 A (Neon 指挥 Sol 全包)'
+            : '方案 B (Neon + Sol 并行分治)'
+        }`,
+      );
+    }
+
+    // Kick off pipeline asynchronously
+    void this.drivePipeline(run.id);
+    return run;
+  }
+
+  /**
+   * Promotes any standard run into an authorized DeepSeek SOP playbook.
+   */
+  promoteRunToSop(runId: string): { sop: SopPlaybook; run: TaskRun } {
+    const run = this.mustGetRun(runId);
+    const existing = run.sopSuggestion?.sopId
+      ? this.db.getSopPlaybook(run.sopSuggestion.sopId)
+      : null;
+
+    const sop = existing
+      ? this.db.upsertSopPlaybook({
+          ...existing,
+          evolutionStage: existing.evolutionStage === 'candidate' ? 'captured' : existing.evolutionStage,
+          authorizedForDeepseek: true,
+          ignoredByUser: false,
+          sourceRunId: run.id,
+        })
+      : this.db.upsertSopPlaybook(synthesizeSopFromRun(run, true));
+
+    if (run.sopSuggestion) {
+      run.sopSuggestion = { ...run.sopSuggestion, sopId: sop.id, dismissed: true };
+    }
+    run.matchedSopId = sop.id;
+    run.matchedSopName = sop.name;
+    this.emitTelemetry(
+      run,
+      'auto_chore',
+      'phase',
+      `⚡ 已提炼并授权 DeepSeek SOP：${sop.name} (v${sop.version} · ${sop.evolutionStage.toUpperCase()})`,
+      `后续同类任务命中指纹 [${sop.fingerprint}] 时将自动直派 DeepSeek 执行并受 Astra 高危步骤前置审计护航。`,
+    );
+    this.broadcastRun(run);
+    return { sop, run };
+  }
+
+  authorizeSopSuggestion(runId: string): { sop: SopPlaybook; run: TaskRun } {
+    return this.promoteRunToSop(runId);
+  }
+
+  dismissSopSuggestion(runId: string, ignoreForever = false): TaskRun {
+    const run = this.mustGetRun(runId);
+    if (run.sopSuggestion) {
+      if (ignoreForever) {
+        const existing = this.db.getSopPlaybook(run.sopSuggestion.sopId);
+        if (existing) {
+          this.db.upsertSopPlaybook({
+            ...existing,
+            ignoredByUser: true,
+            authorizedForDeepseek: false,
+          });
+        }
+      }
+      run.sopSuggestion = { ...run.sopSuggestion, dismissed: true };
+      this.broadcastRun(run);
+    }
+    return run;
+  }
+
+  upgradeSopVersion(runId: string, note?: string): { sop: SopPlaybook; run: TaskRun } {
+    const run = this.mustGetRun(runId);
+    const existing = run.matchedSopId ? this.db.getSopPlaybook(run.matchedSopId) : null;
+    const baseSop = existing || synthesizeSopFromRun(run, true);
+    const nextVersion = baseSop.version + 1;
+    const recoveryNote =
+      note?.trim() ||
+      run.sopEscalatedFromDeepseek?.reason ||
+      '已纳入 Carbon + Neon 异常排障恢复策略与前置依赖校验';
+
+    const upgradedSteps: SopPhaseStep[] = baseSop.steps.map((s, idx) =>
+      idx === 0
+        ? {
+            ...s,
+            action: `${s.action}\n[v${nextVersion} FIX 增强校验]: ${recoveryNote}`,
+          }
+        : s,
+    );
+
+    const nextGuards = [
+      ...new Set([
+        ...(baseSop.pitfallsAndGuards || []),
+        `[v${nextVersion} FIX] ${recoveryNote}`,
+      ]),
+    ].slice(0, 15);
+
+    const sop = this.db.upsertSopPlaybook({
+      ...baseSop,
+      version: nextVersion,
+      evolutionStage: 'fix',
+      authorizedForDeepseek: true,
+      steps: upgradedSteps,
+      pitfallsAndGuards: nextGuards,
+      sourceRunId: run.id,
+    });
+
+    if (run.sopEscalatedFromDeepseek) {
+      run.sopEscalatedFromDeepseek = {
+        ...run.sopEscalatedFromDeepseek,
+        upgradedToVersion: nextVersion,
+      };
+    }
+    this.emitTelemetry(
+      run,
+      'planner',
+      'phase',
+      `✅ SOP「${sop.name}」已演进至 v${nextVersion} (FIX)`,
+      `已将本次 Carbon + Neon 的异常经验沉淀入防坑护栏，后续 DeepSeek 执行将自动规避该问题。`,
+    );
+    this.broadcastRun(run);
+    return { sop, run };
+  }
+
+  exportSopSkill(sopId: string): string {
+    const sop = this.db.getSopPlaybook(sopId);
+    if (!sop) {
+      throw new Error(`SOP not found: ${sopId}`);
+    }
+    return exportSopToSkillMarkdown(sop);
+  }
+
+  importSopSkill(markdown: string): SopPlaybook {
+    const parsed = parseSkillMarkdownToSop(markdown);
+    return this.db.upsertSopPlaybook(parsed);
+  }
+
+  /**
+   * Hot-swaps a role's bound model, channel, or thinking level at any time!
+   */
+  updateRunRoleBinding(
+    runId: string,
+    slotId: RoleSlotId,
+    patch: Partial<RoleBinding>,
+  ): TaskRun {
+    const run = this.mustGetRun(runId);
+    run.roleBindings[slotId] = {
+      ...run.roleBindings[slotId],
+      ...patch,
+      slotId,
+    };
+    const spec = this.db.resolveModelSpec(run.roleBindings[slotId].modelSpecId);
+    this.emitTelemetry(
+      run,
+      slotId,
+      'phase',
+      `节点模型已热切换 → ${spec.displayName}`,
+      `槽位 [${slotId}] 已切换为 ${spec.displayName} (通道: ${run.roleBindings[slotId].channel}, 思考强度: ${run.roleBindings[slotId].thinkingLevel})。`,
+    );
+    this.broadcastRun(run);
+    return run;
+  }
+
+  /**
+   * Hot-swaps execution topology between Scheme A and Scheme B!
+   */
+  updateRunTopology(runId: string, topology: WorkflowTopology): TaskRun {
+    const run = this.mustGetRun(runId);
+    run.topology = topology;
+    this.emitTelemetry(
+      run,
+      undefined,
+      'phase',
+      `编排拓扑已切换 → ${topology === 'scheme_a' ? '方案 A' : '方案 B'}`,
+      topology === 'scheme_a'
+        ? '后续轮次将采用方案 A (Neon 指挥 Sol 全包)。'
+        : '后续轮次将采用方案 B (Neon + Sol 并行分治)。',
+    );
+    this.broadcastRun(run);
+    return run;
+  }
+
+  /**
+   * Live toggles automation gate switches on an active or paused run!
+   */
+  updateRunSwitches(runId: string, patch: Partial<AutomationSwitches>): TaskRun {
+    const run = this.mustGetRun(runId);
+    run.switches = {
+      ...run.switches,
+      ...patch,
+    };
+    this.broadcastRun(run);
+    return run;
+  }
+
+  /**
+   * Updates per-session pipeline stages strictly for this TaskRun!
+   */
+  updateRunStageConfig(runId: string, patch: Partial<SessionStageConfig>): TaskRun {
+    const run = this.mustGetRun(runId);
+    const current = normalizeStageConfig(run.stageConfig, run.switches);
+
+    const next = applyStageConfigPatch(current, patch);
+    if (next === current) return run;
+    run.stageConfig = next;
+
+    const label =
+      next.presetId !== 'custom'
+        ? STAGE_PRESETS[next.presetId].name
+        : `自定义 (${countEnabledStages(next)} 步)`;
+
+    this.emitTelemetry(
+      run,
+      undefined,
+      'phase',
+      `本会话执行环节已更新 → ${label}`,
+      `规划:${next.enablePlanning ? '开' : '关'} | 方案严审:${next.enablePlanAudit ? '开' : '关'} | 主体执行:${
+        next.enableMainExecution ? next.executionStyle : '关'
+      } | 架构审:${next.enableArchReview ? '开' : '关'} | 算法审:${
+        next.enableAlgoReview ? '开' : '关'
+      } | Claude 审:${next.enableClaudeReview ? '开' : '关'} | 终局审计:${next.enableFinalAudit ? '开' : '关'}`,
+    );
+    this.broadcastRun(run);
+    return run;
+  }
+
+  pauseRun(runId: string): TaskRun {
+    this.activeAborts.get(runId)?.abort();
+    this.steeringRunIds.delete(runId);
+    const pendingSteers = this.pendingSteers.get(runId);
+    if (pendingSteers?.length) {
+      this.setRunQueue(runId, [...pendingSteers, ...this.getRunQueue(runId)]);
+      this.pendingSteers.delete(runId);
+    }
+    const run = this.mustGetRun(runId);
+    run.status = 'paused';
+    if (run.executionMode === 'workflow_graph') {
+      run.activeNodeIds = [];
+      for (const state of Object.values(run.nodeStates ?? {})) if (state.status === 'running') state.status = 'pending';
+    }
+    run.statusMessage = '已暂停流水线（可切换任意阶段模型后点击继续或从检查点重跑）';
+    this.broadcastRun(run);
+    return run;
+  }
+
+  async approvePlanAndContinue(
+    runId: string,
+    opts?: { replan?: boolean; feedback?: string },
+  ): Promise<TaskRun> {
+    const run = this.mustGetRun(runId);
+    if (run.status !== 'waiting_plan_approval') return run;
+    if (opts?.feedback?.trim()) {
+      run.userPlanFeedback = opts.feedback.trim();
+    }
+    if (opts?.replan) {
+      if (run.executionMode === 'workflow_graph') restartWorkflowExecution(run, true);
+      run.plan = undefined;
+      run.planAuditHistory = [];
+      run.planConsensusPassed = undefined;
+      run.checkpoints = run.checkpoints.filter((checkpoint) => checkpoint.stageKey === 'baseline');
+      run.rounds = [];
+      run.currentRoundIndex = 0;
+      run.status = 'queued';
+      run.statusMessage = '正在根据你的反馈意见重新生成顶层方案...';
+      this.broadcastRun(run);
+      if (run.executionMode === 'workflow_graph') await this.pipelineStops.get(runId);
+      void this.drivePipeline(runId);
+      return run;
+    }
+
+    if (run.workflowRuntime?.waiting?.kind === 'plan') run.workflowRuntime.decision = 'approve';
+    if (run.planConsensusPassed === false) {
+      this.markPlanReady(run);
+    }
+    run.status = 'executing_round';
+    run.statusMessage = '顶层方案已确认，开始进入研发执行与交叉审核循环...';
+    this.broadcastRun(run);
+    if (run.executionMode === 'workflow_graph') await this.pipelineStops.get(runId);
+    void this.drivePipeline(runId);
+    return run;
+  }
+
+  async resolveHumanArbitration(
+    runId: string,
+    decision: 'force_pass_round' | 'retry_more_loops',
+    extraGuidance?: string,
+  ): Promise<TaskRun> {
+    const run = this.mustGetRun(runId);
+
+    if (run.executionMode === 'workflow_graph') {
+      if (run.status !== 'waiting_human_arbitration' || !run.workflowRuntime?.waiting) return run;
+      run.workflowRuntime.decision = decision === 'force_pass_round' ? 'approve' : 'retry';
+      run.workflowRuntime.guidance = extraGuidance?.trim();
+      run.status = 'executing_round';
+      run.statusMessage = decision === 'force_pass_round' ? '已记录人工放行。' : '正在重新执行待裁决节点。';
+      this.broadcastRun(run);
+      await this.pipelineStops.get(runId);
+      void this.drivePipeline(runId);
+      return run;
+    }
+
+    // Handle DeepSeek SOP Pre-Shutdown Audit arbitration
+    if (run.executionMode === 'deepseek_sop') {
+      if (decision === 'force_pass_round') {
+        run.status = 'executing_round';
+        run.statusMessage = '人工已确认放行高危关机步骤，继续执行收尾与终审...';
+        this.emitTelemetry(
+          run,
+          'auto_chore',
+          'phase',
+          '人工裁决放行高危步骤',
+          extraGuidance?.trim() || '操作员已人工确认并放行被拦截的高危/关机步骤。',
+        );
+        this.broadcastRun(run);
+        void this.drivePipeline(runId, { forceAllowDestructive: true });
+        return run;
+      }
+
+      if (extraGuidance?.trim()) {
+        run.userPlanFeedback = extraGuidance.trim();
+      }
+      run.status = 'executing_round';
+      run.statusMessage = '正在按人工补充意见重新执行 SOP 数据拉回与保命审计...';
+      this.broadcastRun(run);
+      void this.drivePipeline(runId);
+      return run;
+    }
+
+    const activeRound = run.rounds[run.currentRoundIndex];
+    if (!activeRound) return run;
+
+    if (decision === 'force_pass_round') {
+      const sha = await this.gitMgr.commitAll(
+        run.worktreePath,
+        `feat(round-${activeRound.roundIndex}): human arbitration approved checkpoint`,
+      );
+      activeRound.status = 'passed';
+      activeRound.latestCommitSha = sha;
+      run.checkpoints.push({
+        stageKey: `round_${activeRound.roundIndex}_done`,
+        label: `Round ${activeRound.roundIndex} 人工放行快照`,
+        gitSha: sha,
+        roundIndex: activeRound.roundIndex,
+        timestamp: new Date().toISOString(),
+      });
+      run.currentRoundIndex += 1;
+      run.status = 'executing_round';
+      this.emitTelemetry(run, undefined, 'phase', '人工裁决放行本轮', '已记录快照并推进至下一阶段。');
+      this.broadcastRun(run);
+      void this.drivePipeline(runId);
+      return run;
+    }
+
+    // Retry with extra guidance
+    if (extraGuidance?.trim() && activeRound.crossReviews.length > 0) {
+      const latestRev = activeRound.crossReviews[activeRound.crossReviews.length - 1];
+      latestRev.consolidatedActionItems.unshift({
+        id: `human-${Date.now()}`,
+        reviewer: 'carbon_arch',
+        severity: 'blocker',
+        category: 'correctness',
+        file: '(human-directive)',
+        title: '人工裁决补充整改指令',
+        detail: extraGuidance.trim(),
+        suggestedFix: extraGuidance.trim(),
+      });
+    }
+    run.switches.maxReviewLoopsPerRound += 2;
+    run.status = 'executing_round';
+    this.broadcastRun(run);
+    void this.drivePipeline(runId);
+    return run;
+  }
+
+  /**
+   * Resets worktree to a saved stage checkpoint SHA and re-runs from there (ideal after swapping models!).
+   */
+  async rerunFromCheckpoint(runId: string, stageKey: string): Promise<TaskRun> {
+    if (this.activeAborts.has(runId)) {
+      this.pauseRun(runId);
+      await this.pipelineStops.get(runId);
+    }
+
+    const run = this.mustGetRun(runId);
+    const cpIndex = run.checkpoints.findIndex((c) => c.stageKey === stageKey);
+    if (cpIndex === -1) {
+      throw new Error(`Checkpoint not found: ${stageKey}`);
+    }
+    const cp = run.checkpoints[cpIndex];
+    await this.gitMgr.resetWorktreeToSha(run.worktreePath, cp.gitSha);
+    run.checkpoints = run.checkpoints.slice(0, cpIndex + 1);
+    run.errorMessage = undefined;
+    run.finalAudit = undefined;
+    run.finalDiffPatch = undefined;
+    run.finalChangedFiles = undefined;
+
+    if (stageKey === 'baseline') {
+      run.plan = undefined;
+      run.planAuditHistory = [];
+      run.planConsensusPassed = undefined;
+      run.rounds = [];
+      run.currentRoundIndex = 0;
+      run.status = 'queued';
+    } else {
+      const targetRoundIdx = cp.roundIndex ? cp.roundIndex : 0;
+      run.currentRoundIndex = targetRoundIdx;
+      run.rounds.forEach((r, idx) => {
+        if (idx >= targetRoundIdx) {
+          r.status = 'pending';
+          r.crossReviews = [];
+          r.commanderDispatches = [];
+          r.schemeASummaries = undefined;
+          r.autoChoreSummary = undefined;
+          r.baseCommitSha = cp.gitSha;
+        }
+      });
+      run.status = 'executing_round';
+    }
+    if (run.executionMode === 'workflow_graph') restartWorkflowExecution(run, stageKey === 'baseline');
+
+    this.emitTelemetry(
+      run,
+      undefined,
+      'phase',
+      `已回滚至断点 [${cp.label}] 并使用当前模型配置重跑`,
+      `Git Worktree 已重置至 ${cp.gitSha.slice(0, 8)}。`,
+    );
+    this.broadcastRun(run);
+    void this.drivePipeline(runId);
+    return run;
+  }
+
+  async resumeRun(runId: string): Promise<TaskRun> {
+    if (this.activeAborts.get(runId)?.signal.aborted) await this.pipelineStops.get(runId);
+    const run = this.mustGetRun(runId);
+    if (run.status === 'waiting_plan_approval' ||
+      (run.executionMode === 'workflow_graph' && run.status === 'waiting_human_arbitration')) return run;
+    run.errorMessage = undefined;
+    run.status = run.plan ? 'executing_round' : 'queued';
+    this.broadcastRun(run);
+    void this.drivePipeline(runId);
+    return run;
+  }
+
+  async mergeRunToMainRepo(runId: string): Promise<TaskRun> {
+    const initial = this.mustGetRun(runId);
+    if (!initial.worktreePath || initial.status === 'completed_merged') {
+      throw new Error('此任务没有可合并的沙箱分支。');
+    }
+    const realRepo = fs.realpathSync(initial.repoPath);
+    const repoKey = process.platform === 'win32' ? realRepo.toLowerCase() : realRepo;
+    if (this.mergingRepos.has(repoKey) || this.editingSandboxes.has(runId)) {
+      throw new Error('仓库或沙箱正在处理其他变更，请稍后重试。');
+    }
+    this.mergingRepos.add(repoKey);
+    this.editingSandboxes.add(runId);
+    try {
+      return await this.mergeSandbox(initial);
+    } finally {
+      this.mergingRepos.delete(repoKey);
+      this.editingSandboxes.delete(runId);
+    }
+  }
+
+  private async mergeSandbox(run: TaskRun): Promise<TaskRun> {
+    await this.gitMgr.commitAll(run.worktreePath, 'chore(final): finalize ' + run.id.slice(0, 8));
+    const merge = () => this.gitMgr.mergeBackToMainRepo(
+      run.repoPath, run.integrationBranch, 'feat(ai-hub): ' + run.instruction.slice(0, 72), run.sourceBranch,
+    );
+    let mergedSha: string;
+    try {
+      mergedSha = await merge();
+    } catch (error) {
+      if (!(error instanceof MainMergeConflict)) throw error;
+      const upstream = await runGit(['rev-parse', 'refs/heads/' + run.sourceBranch], run.repoPath);
+      this.emitTelemetry(run, 'executor_lead', 'phase', '主仓库合并已撤销，正在沙箱内变基',
+        '将任务分支变基到 ' + run.sourceBranch + ' (' + upstream.slice(0, 8) + ')。');
+      try {
+        let files = await this.gitMgr.rebaseWorktreeOnto(run.worktreePath, upstream);
+        while (files.length) {
+          this.emitTelemetry(run, 'executor_lead', 'phase', '处理沙箱变基冲突', files.join('\n'));
+          if (run.roleBindings.executor_lead.channel === 'dry_run_sim') {
+            this.gitMgr.resolveSimulatedRebaseConflicts(run.worktreePath, files);
+          } else {
+            await this.invokeRunAgent(run.id, {
+              db: this.db,
+              agyBridgeScriptPath: this.agyBridgeScriptPath,
+              slotId: 'executor_lead',
+              binding: run.roleBindings.executor_lead,
+              purposeTag: 'merge_rebase_conflict',
+              cwd: run.worktreePath,
+              writable: true,
+              allowShellCommands: true,
+              signal: this.activeAborts.get(run.id)?.signal,
+              systemPrompt: '你是 Neon，负责解决沙箱内 Git 变基冲突。保留上游和任务的有效修改，确保文件可构建。不要自行提交、继续或中止变基。',
+              userPrompt: '仅解决下列冲突文件，移除冲突标记并运行相关验证：\n' + files.join('\n'),
+              onBeforeInvoke: (slotId) => this.consumeCallBudget(run.id, slotId),
+            });
+          }
+          files = await this.gitMgr.completeRebaseAfterResolve(run.worktreePath, files);
+        }
+      } catch (rebaseError) {
+        await this.gitMgr.abortRebase(run.worktreePath);
+        this.emitTelemetry(run, 'executor_lead', 'warning', '沙箱变基已撤销', String(rebaseError));
+        throw rebaseError;
+      }
+      run = this.mustGetRun(run.id);
+      run.baselineSha = upstream;
+      const diff = await this.gitMgr.captureDiffAgainst(run.worktreePath, upstream);
+      run.finalDiffPatch = diff.diffPatch;
+      run.finalChangedFiles = diff.changedFiles;
+      this.broadcastRun(run);
+      this.emitTelemetry(run, 'executor_lead', 'phase', '沙箱变基完成，重新合并主仓库',
+        '已更新最终变更，共 ' + diff.changedFiles.length + ' 个文件。');
+      mergedSha = await merge();
+    }
+    run.mergedCommitSha = mergedSha;
+    run.revertedCommitSha = undefined;
+    run.status = 'completed_merged';
+    run.activeStageSlot = undefined;
+    run.statusMessage = `已成功合入主仓库分支 ${run.sourceBranch} (${mergedSha.slice(0, 8)})`;
+    this.emitTelemetry(
+      run,
+      undefined,
+      'phase',
+      '已合并回主分支',
+      `隔离分支 ${run.integrationBranch} 已无损合并入 ${run.sourceBranch}，最新 Commit: ${mergedSha}`,
+    );
+    this.broadcastRun(run);
+    return run;
+  }
+
+  async discardRunFile(runId: string, relFilePath: string): Promise<{ ok: true; run: TaskRun }> {
+    const run = this.mustGetRun(runId);
+    if (run.status === 'completed_merged' || !run.worktreePath || !run.baselineSha) {
+      throw new Error('此任务没有可剔除变更的沙箱。');
+    }
+    if (this.activeAborts.has(runId) || this.editingSandboxes.has(runId)) {
+      throw new Error('沙箱正在执行任务，请等待当前操作结束。');
+    }
+    this.editingSandboxes.add(runId);
+    try {
+      const diff = await this.gitMgr.discardFileInWorktree(run.worktreePath, run.baselineSha, relFilePath);
+      const latest = this.mustGetRun(runId);
+      latest.finalDiffPatch = diff.diffPatch;
+      latest.finalChangedFiles = diff.changedFiles;
+      const round = latest.rounds.at(-1);
+      if (round) {
+        const roundDiff = await this.gitMgr.captureDiffAgainst(latest.worktreePath, round.baseCommitSha);
+        round.diffPreview = roundDiff.diffPatch;
+        round.changedFiles = roundDiff.changedFiles;
+      }
+      this.broadcastRun(latest);
+      return { ok: true, run: latest };
+    } finally {
+      this.editingSandboxes.delete(runId);
+    }
+  }
+
+  /**
+   * Safely reverts a previously merged commit in the user's primary repository via `git revert`.
+   */
+  async revertMergedRun(runId: string): Promise<TaskRun> {
+    const run = this.mustGetRun(runId);
+    if (!run.mergedCommitSha) {
+      throw new Error('该任务尚未合并回主分支，无法执行安全撤销。');
+    }
+    const revertedSha = await this.gitMgr.revertMergedCommit(run.repoPath, run.mergedCommitSha);
+    run.revertedCommitSha = revertedSha;
+    run.status = 'reverted';
+    run.activeStageSlot = undefined;
+    run.statusMessage = `已安全撤销合并提交 (${run.mergedCommitSha.slice(0, 8)} → revert ${revertedSha.slice(0, 8)})`;
+    this.emitTelemetry(
+      run,
+      undefined,
+      'phase',
+      '已安全撤销主分支合并提交 (git revert)',
+      `原合并提交: ${run.mergedCommitSha}\n撤销提交: ${revertedSha}`,
+    );
+    this.broadcastRun(run);
+    return run;
+  }
+
+  async submitFollowUp(
+    runId: string,
+    payload: Omit<Parameters<ControlPlaneOrchestrator['sendRunMessage']>[1], 'mode'>,
+  ): Promise<TaskRun> {
+    return this.sendRunMessage(runId, { ...payload, mode: 'queue' });
+  }
+
+  async sendRunMessage(
+    runId: string,
+    payload: { prompt: string; attachments?: ImageAttachment[]; pinnedFiles?: string[]; mode?: MidRunSendMode },
+  ): Promise<TaskRun> {
+    const run = this.mustGetRun(runId);
+    const item: QueuedUserMessage = {
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      prompt: this.maskMessagePrompt(run, payload.prompt),
+      ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+      ...(payload.pinnedFiles?.length ? { pinnedFiles: payload.pinnedFiles } : {}),
+      mode: payload.mode ?? 'queue',
+    };
+
+    if (FOLLOW_UP_STATUSES.has(run.status) && !this.startingFollowUps.has(runId)) {
+      return this.startIncrementalFollowUpRound(run, item);
+    }
+    if (run.status === 'waiting_plan_approval' && item.mode === 'steer') {
+      this.mergeMessageContext(run, [item]);
+      this.broadcastRun(run);
+      return this.approvePlanAndContinue(runId, { replan: true, feedback: item.prompt });
+    }
+    if (run.status === 'waiting_human_arbitration') {
+      this.mergeMessageContext(run, [item]);
+      this.broadcastRun(run);
+      return this.resolveHumanArbitration(runId, 'retry_more_loops', item.prompt);
+    }
+    if (item.mode === 'steer') {
+      this.broadcastRun(run);
+      return this.triggerMidRunSteer(runId, item);
+    }
+
+    const queue = [...this.getRunQueue(runId), item];
+    this.setRunQueue(runId, queue);
+    this.emitTelemetry(run, undefined, 'phase', `📥 消息已加入待执行队列 (排队第 ${queue.length} 条)`, item.prompt);
+    this.broadcastRun(run);
+    return run;
+  }
+
+  updateQueuedMessage(runId: string, messageId: string, patch: { prompt?: string; direction?: 'up' | 'down' }): TaskRun {
+    const run = this.mustGetRun(runId);
+    const queue = [...this.getRunQueue(runId)];
+    const index = queue.findIndex((item) => item.id === messageId);
+    if (index < 0) throw new Error('该消息已离开待执行队列。');
+    if (patch.prompt !== undefined) {
+      queue[index] = { ...queue[index], prompt: this.maskMessagePrompt(run, patch.prompt) };
+    }
+    if (patch.direction) {
+      const target = index + (patch.direction === 'up' ? -1 : 1);
+      if (target >= 0 && target < queue.length) {
+        [queue[index], queue[target]] = [queue[target], queue[index]];
+      }
+    }
+    this.setRunQueue(runId, queue);
+    this.broadcastRun(run);
+    return run;
+  }
+
+  removeQueuedMessage(runId: string, messageId: string): TaskRun {
+    const run = this.mustGetRun(runId);
+    this.setRunQueue(runId, this.getRunQueue(runId).filter((item) => item.id !== messageId));
+    this.broadcastRun(run);
+    return run;
+  }
+
+  async promoteQueuedMessageToSteer(runId: string, messageId: string): Promise<TaskRun> {
+    const item = this.getRunQueue(runId).find((message) => message.id === messageId);
+    if (!item) throw new Error('该消息已离开待执行队列。');
+    this.removeQueuedMessage(runId, messageId);
+    try {
+      return await this.sendRunMessage(runId, { ...item, mode: 'steer' });
+    } catch (error) {
+      const run = this.db.getRun(runId);
+      if (run) {
+        this.setRunQueue(runId, [item, ...this.getRunQueue(runId)]);
+        this.broadcastRun(run);
+      }
+      throw error;
+    }
+  }
+
+  private maskMessagePrompt(run: TaskRun, prompt: string): string {
+    const rawPrompt = (prompt || '').trim();
+    if (!rawPrompt) {
+      throw new Error('消息内容不能为空。');
+    }
+
+    const { maskedText: maskedPrompt, secretCount } = secretVault.extractAndMask(run.id, rawPrompt);
+    if (secretCount > 0) {
+      run.maskedSecretsCount = Math.max(run.maskedSecretsCount ?? 0, secretCount);
+    }
+    return maskedPrompt;
+  }
+
+  private async prepareIncrementalWorktree(run: TaskRun): Promise<string> {
+    const recreateFromMain =
+      run.status === 'completed_merged' ||
+      run.status === 'reverted' ||
+      !fs.existsSync(run.worktreePath);
+
+    const wt = await this.gitMgr.ensureIntegrationWorktree(
+      run.repoPath,
+      run.id,
+      run.integrationBranch,
+      recreateFromMain,
+    );
+    this.mustGetRun(run.id);
+
+    run.sourceBranch = wt.sourceBranch;
+    run.integrationBranch = wt.integrationBranch;
+    run.worktreePath = wt.worktreePath;
+    if (recreateFromMain) {
+      run.baselineSha = wt.headSha;
+      run.finalDiffPatch = undefined;
+      run.finalChangedFiles = undefined;
+      run.mergedCommitSha = undefined;
+      run.revertedCommitSha = undefined;
+    }
+    return wt.headSha;
+  }
+
+  private appendIncrementalRound(run: TaskRun, item: QueuedUserMessage, baseCommitSha: string, title: string): RoundSpec {
+    if (!run.plan) {
+      run.plan = {
+        summary: `增量演进计划：${run.instruction.slice(0, 60)}`,
+        architectureMarkdown: '基于当前代码基线执行增量迭代与交叉验证。',
+        interfaceContract: '严格保持既有模块接口兼容性与类型安全。',
+        scopeBoundaries: {
+          backendPaths: ['backend', 'server', 'api'],
+          generalPaths: ['frontend', 'client', 'src', 'shared'],
+          sharedReadOnlyPaths: [],
+        },
+        rounds: [],
+        globalRisksAndInvariants: [
+          '所有外部输入必须进行空值与边界校验',
+          '保持与既有代码契约完全兼容',
+        ],
+      };
+    }
+
+    if (run.executionMode !== 'workflow_graph') run.executionMode = 'standard';
+
+    const followUpSpec: RoundSpec = {
+      roundIndex: run.plan.rounds.length + 1,
+      title,
+      objective: item.prompt,
+      deepseekAutoTasks: [],
+      neonTasks: [`在既有代码基础上落实前端/胶水增量改动：${item.prompt}`],
+      solBackendTasks: [`在既有代码基础上落实后端模块增量改动：${item.prompt}`],
+      algorithmAuditFocus: ['本次增量变更的边界条件、复杂度退化与对既有功能的回归风险'],
+      verificationCommands: [],
+      acceptanceChecklist: ['完整交付本次追问增量需求，禁止遗留 TODO/FIXME/Not implemented 占位代码'],
+    };
+
+    run.plan.rounds.push(followUpSpec);
+    run.rounds.push({
+      roundIndex: followUpSpec.roundIndex,
+      title: followUpSpec.title,
+      status: 'pending',
+      baseCommitSha,
+      crossReviews: [],
+    });
+
+    run.currentRoundIndex = run.plan.rounds.length - 1;
+    run.errorMessage = undefined;
+    run.finalAudit = undefined;
+    run.status = 'executing_round';
+    run.activeStageSlot = run.stageConfig.enableMainExecution && run.stageConfig.executionStyle === 'builder_only'
+      ? 'backend_builder'
+      : 'executor_lead';
+    return followUpSpec;
+  }
+
+  private recordFollowUp(run: TaskRun, item: QueuedUserMessage, roundIndex: number): void {
+    (run.followUps ??= []).push({
+      id: item.id,
+      timestamp: new Date().toISOString(),
+      prompt: item.prompt,
+      attachments: item.attachments,
+      pinnedFiles: item.pinnedFiles,
+      roundIndex,
+    });
+  }
+
+  private async startIncrementalFollowUpRound(run: TaskRun, item: QueuedUserMessage): Promise<TaskRun> {
+    const runId = run.id;
+    this.startingFollowUps.add(runId);
+    try {
+      await this.pipelineStops.get(runId);
+      run = this.mustGetRun(runId);
+      const base = await this.prepareIncrementalWorktree(run);
+      const followUpNum = (run.followUps?.length ?? 0) + 1;
+      const round = this.appendIncrementalRound(run, item, base, `Follow-up #${followUpNum} · 增量迭代`);
+      this.recordFollowUp(run, item, round.roundIndex);
+      if (run.executionMode === 'workflow_graph') restartWorkflowExecution(run, false);
+      run.statusMessage = `💬 收到 Follow-up #${followUpNum} 追问，正在启动增量迭代 Round ${round.roundIndex}...`;
+      this.emitTelemetry(run, undefined, 'phase', `💬 任务内追问 Follow-up #${followUpNum} (Round ${round.roundIndex})`, item.prompt);
+      this.broadcastRun(run);
+    } finally {
+      this.startingFollowUps.delete(runId);
+    }
+    if (this.steeringRunIds.has(runId)) return this.applyPendingSteersAndRestart(runId);
+    void this.drivePipeline(runId);
+    return this.mustGetRun(runId);
+  }
+
+  private async dequeueNextQueuedMessageIntoRound(runId: string, signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted();
+    if (this.getRunQueue(runId).length === 0) return false;
+    const initial = this.mustGetRun(runId);
+    const fromMain = initial.status === 'completed_merged';
+    const base = fromMain
+      ? await this.prepareIncrementalWorktree(initial)
+      : await this.gitMgr.commitAll(initial.worktreePath, 'chore: snapshot before queued follow-up');
+    signal.throwIfAborted();
+
+    // Re-read after Git I/O so edits, reordering and removals apply until the round starts.
+    const [item, ...remaining] = this.getRunQueue(runId);
+    if (!item) return false;
+    const run = fromMain ? initial : this.mustGetRun(runId);
+    const round = this.appendIncrementalRound(run, item, base, `Round ${(run.plan?.rounds.length ?? 0) + 1} · 队列续接指令`);
+    this.recordFollowUp(run, item, round.roundIndex);
+    run.statusMessage = `${round.title} · 正在开始执行排队消息...`;
+    this.setRunQueue(runId, remaining);
+    this.emitTelemetry(run, undefined, 'phase', `📤 自动出队执行下一条排队消息 (剩余 ${remaining.length} 条)`, item.prompt);
+    this.broadcastRun(run);
+    return true;
+  }
+
+  private mergeMessageContext(run: TaskRun, items: QueuedUserMessage[]): void {
+    const attachments = items.flatMap((item) => item.attachments ?? []);
+    const pinnedFiles = items.flatMap((item) => item.pinnedFiles ?? []);
+    if (attachments.length) run.attachments = [...(run.attachments ?? []), ...attachments];
+    if (pinnedFiles.length) run.pinnedFiles = [...new Set([...(run.pinnedFiles ?? []), ...pinnedFiles])];
+  }
+
+  private async triggerMidRunSteer(runId: string, item: QueuedUserMessage): Promise<TaskRun> {
+    const run = this.mustGetRun(runId);
+    this.pendingSteers.set(runId, [...(this.pendingSteers.get(runId) ?? []), item]);
+    this.steeringRunIds.add(runId);
+    this.emitTelemetry(run, undefined, 'phase', '⚡ 收到中途插话指令，正在中断当前子调用并实时转向', item.prompt);
+    const active = this.activeAborts.get(runId);
+    if (active) active.abort();
+    else if (!this.startingFollowUps.has(runId)) return this.applyPendingSteersAndRestart(runId);
+    return this.mustGetRun(runId);
+  }
+
+  private async applyPendingSteersAndRestart(runId: string): Promise<TaskRun> {
+    this.steeringRunIds.delete(runId);
+    const steers = this.pendingSteers.get(runId) ?? [];
+    this.pendingSteers.delete(runId);
+    const run = this.mustGetRun(runId);
+    if (!steers.length) return run;
+
+    const combined: QueuedUserMessage = {
+      ...steers[0],
+      prompt: steers.map((item) => item.prompt).join('\n\n'),
+      attachments: steers.flatMap((item) => item.attachments ?? []),
+      pinnedFiles: [...new Set(steers.flatMap((item) => item.pinnedFiles ?? []))],
+    };
+    this.emitTelemetry(run, undefined, 'phase', '⚡ 收到中途插话指令，已中断当前子调用并实时转向', combined.prompt);
+    if (FOLLOW_UP_STATUSES.has(run.status)) return this.startIncrementalFollowUpRound(run, combined);
+
+    run.errorMessage = undefined;
+    run.finalAudit = undefined;
+    const restartGraphPlanning = !run.plan || run.status === 'planning' || run.status === 'waiting_plan_approval';
+    if (run.executionMode === 'deepseek_sop' || !run.plan || run.status === 'planning' ||
+      (run.executionMode === 'workflow_graph' && run.status === 'waiting_plan_approval')) {
+      run.userPlanFeedback = [run.userPlanFeedback, combined.prompt].filter(Boolean).join('\n\n');
+      this.mergeMessageContext(run, [combined]);
+      if (run.executionMode === 'deepseek_sop') {
+        run.status = 'executing_round';
+        run.statusMessage = '⚡ 已按中途插话指令继续 SOP 执行...';
+      } else {
+        run.plan = undefined;
+        run.planAuditHistory = [];
+        run.planConsensusPassed = undefined;
+        run.checkpoints = run.checkpoints.filter((checkpoint) => checkpoint.stageKey === 'baseline');
+        run.rounds = [];
+        run.currentRoundIndex = 0;
+        run.status = 'planning';
+        run.statusMessage = '⚡ 已按中途插话指令重启顶层规划...';
+      }
+    } else {
+      if (run.currentRoundIndex >= run.plan.rounds.length) {
+        const lastSha = run.rounds.at(-1)?.latestCommitSha ?? run.baselineSha;
+        this.appendIncrementalRound(run, combined, lastSha, `Round ${run.plan.rounds.length + 1} · 中途插话转向`);
+      }
+      const spec = run.plan.rounds[run.currentRoundIndex];
+      const record = run.rounds[run.currentRoundIndex];
+      spec.objective += `\n[中途插话转向]: ${combined.prompt}`;
+      spec.neonTasks.push(`中途插话转向指令：${combined.prompt}`);
+      spec.solBackendTasks.push(`中途插话转向指令：${combined.prompt}`);
+      this.recordFollowUp(run, combined, spec.roundIndex);
+      const latestReview = record.crossReviews.at(-1);
+      if (latestReview) {
+        latestReview.consolidatedActionItems.unshift({
+          id: `steer-${combined.id}`, reviewer: 'carbon_arch', severity: 'blocker', category: 'correctness',
+          file: '(human-directive)', title: '中途插话转向指令', detail: combined.prompt, suggestedFix: combined.prompt,
+        });
+        run.switches.maxReviewLoopsPerRound += 1;
+      }
+      record.status = 'executing';
+      run.status = 'executing_round';
+      run.statusMessage = '⚡ 已中断当前调用并注入中途插话转向指令，继续执行...';
+    }
+    if (run.executionMode === 'workflow_graph') restartWorkflowExecution(run, restartGraphPlanning);
+    this.broadcastRun(run);
+    void this.drivePipeline(runId);
+    return this.mustGetRun(runId);
+  }
+
+  private setDraftPlan(run: TaskRun, plan: ArchitecturePlan): void {
+    run.plan = plan;
+    run.rounds = plan.rounds.map((round) => ({
+      roundIndex: round.roundIndex,
+      title: round.title,
+      status: 'pending',
+      baseCommitSha: run.baselineSha,
+      crossReviews: [],
+    }));
+    run.currentRoundIndex = 0;
+  }
+
+  private markPlanReady(run: TaskRun): void {
+    run.checkpoints.push({
+      stageKey: 'plan_ready',
+      label: 'Stage 1 方案制定完成',
+      gitSha: run.baselineSha,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async auditPlanUntilConsensus(
+    runId: string,
+    signal: AbortSignal,
+    budgetHook: NonNullable<RoleTurnOptions['onBeforeInvoke']>,
+    failoverHook: (slotId: RoleSlotId, fromDesc: string, toDesc: string, errMsg: string) => void,
+  ): Promise<boolean> {
+    let run = this.mustGetRun(runId);
+    const maxPlanLoops = Math.max(2, run.switches.maxReviewLoopsPerRound || 3);
+    const priorIteration = run.planAuditHistory?.at(-1);
+    let carbonConfirmedReady = priorIteration?.carbonConfirmedReady ?? true;
+    let latestCarbonSummary = priorIteration?.carbonSummary ?? run.plan!.summary;
+
+    const invokePlanRole = (
+      slotId: 'auditor_algo_core' | 'reviewer_claude' | 'planner',
+      purposeTag: string,
+      prompts: { systemPrompt: string; userPrompt: string },
+    ) => this.invokeRunAgent(runId, {
+      db: this.db,
+      agyBridgeScriptPath: this.agyBridgeScriptPath,
+      slotId,
+      binding: run.roleBindings[slotId],
+      purposeTag,
+      cwd: run.worktreePath,
+      ...prompts,
+      writable: false,
+      allowShellCommands: false,
+      allowMcpTools: false,
+      ephemeralCleanRoom: slotId !== 'planner',
+      enableAutoFailover: run.switches.enableAutoFailover !== false,
+      onBeforeInvoke: budgetHook,
+      onFailover: (fromDesc, toDesc, error) => failoverHook(slotId, fromDesc, toDesc, error),
+      signal,
+    });
+
+    for (let iteration = (priorIteration?.iteration ?? 0) + 1; iteration <= maxPlanLoops; iteration++) {
+      run.status = 'planning';
+      run.activeStageSlot = 'auditor_algo_core';
+      run.statusMessage = `Astra × Claude 正在并行严审 Carbon 的顶层方案 (第 ${iteration} 轮)...`;
+      this.broadcastRun(run);
+
+      const promptInputs = {
+        instruction: run.instruction,
+        plan: run.plan!,
+        iteration,
+        carbonConfirmedReady,
+        carbonSummary: latestCarbonSummary,
+      };
+      const audits = await Promise.allSettled([
+        invokePlanRole('auditor_algo_core', 'stage1_plan_audit_astra', buildStage1PlanAuditPrompts(promptInputs)),
+        invokePlanRole('reviewer_claude', 'stage1_plan_audit_claude', buildStage1PlanAuditPrompts({
+          ...promptInputs, reviewer: 'Claude',
+        })),
+      ]);
+      signal.throwIfAborted();
+      run = this.mustGetRun(runId);
+      const parseVerdict = (
+        audit: typeof audits[number],
+        reviewer: 'astra_algo' | 'claude_eng',
+        name: string,
+      ) => {
+        if (audit.status === 'rejected') throw audit.reason;
+        const verdict = extractJsonObject<Partial<{
+          approved: boolean;
+          summary: string;
+          findings: ReviewFinding[];
+        }> | null>(secretVault.scrubText(runId, audit.value.finalText), null);
+        const validFindings = Array.isArray(verdict?.findings) &&
+          verdict.findings.every((finding) => finding && ['blocker', 'major', 'minor', 'nit'].includes(finding.severity));
+        const findings: ReviewFinding[] = validFindings
+          ? verdict!.findings!.map((finding, index) => ({
+              ...finding,
+              id: `plan-audit-${reviewer}-${iteration}-${index + 1}`,
+              reviewer,
+            }))
+          : [];
+        const blocking = findings.some((finding) => finding.severity === 'blocker' ||
+          (run.switches.strictMajorBlock && finding.severity === 'major'));
+        return {
+          findings,
+          approved: validFindings && verdict?.approved === true && !blocking,
+          summary: typeof verdict?.summary === 'string' ? verdict.summary : name + ' 未返回有效的方案审计结论。',
+        };
+      };
+      const astra = parseVerdict(audits[0], 'astra_algo', 'Astra');
+      const claude = parseVerdict(audits[1], 'claude_eng', 'Claude');
+      const findings = [...astra.findings, ...claude.findings];
+      const consensusPassed = astra.approved && claude.approved && carbonConfirmedReady;
+      const auditSummary = `Astra: ${astra.summary}\nClaude: ${claude.summary}`;
+      const entry: PlanAuditIteration = {
+        iteration,
+        astraApproved: astra.approved,
+        astraSummary: astra.summary,
+        claudeApproved: claude.approved,
+        claudeSummary: claude.summary,
+        claudeFindings: claude.findings,
+        findings,
+        carbonConfirmedReady,
+        carbonSummary: latestCarbonSummary,
+        consensusPassed,
+        timestamp: new Date().toISOString(),
+      };
+
+      if (consensusPassed) {
+        entry.carbonRevised = iteration > 1;
+        run.planAuditHistory!.push(entry);
+        run.planConsensusPassed = true;
+        this.emitTelemetry(run, 'auditor_algo_core', 'phase',
+          `✅ Claude × Gemini × GPT 三方方案共审达成一致，准予放行 (共 ${iteration} 轮)`, auditSummary);
+        this.broadcastRun(run);
+        return true;
+      }
+
+      if (iteration < maxPlanLoops) {
+        this.emitTelemetry(run, 'auditor_algo_core', 'audit',
+          `第 ${iteration} 轮方案严审未达成一致，退回 Carbon 修订`, auditSummary);
+        const plannerSpec = this.db.resolveModelSpec(run.roleBindings.planner.modelSpecId);
+        run.activeStageSlot = 'planner';
+        run.statusMessage = `${plannerSpec.displayName} 正在根据 Astra 与 Claude 的审计意见修订顶层方案 (第 ${iteration} 轮)...`;
+        this.broadcastRun(run);
+
+        const revision = await invokePlanRole('planner', 'stage1_plan_revision_carbon', buildStage1PlanRevisionPrompts({
+          instruction: run.instruction,
+          plan: run.plan!,
+          astraSummary: astra.summary,
+          claudeSummary: claude.summary,
+          findings,
+        }));
+        signal.throwIfAborted();
+        run = this.mustGetRun(runId);
+        const revisionText = secretVault.scrubText(runId, revision.finalText);
+        const revised = extractJsonObject<Partial<ArchitecturePlan> & {
+          carbonConfirmedReady?: boolean;
+          revisionSummary?: string;
+        } | null>(revisionText, null);
+        const validPlan = typeof revised?.summary === 'string' && typeof revised.architectureMarkdown === 'string' &&
+          typeof revised.interfaceContract === 'string' && Array.isArray(revised.scopeBoundaries?.backendPaths) &&
+          Array.isArray(revised.scopeBoundaries.generalPaths) && Array.isArray(revised.scopeBoundaries.sharedReadOnlyPaths) &&
+          Array.isArray(revised.globalRisksAndInvariants) && Array.isArray(revised.rounds) &&
+          revised.rounds.length > 0 && revised.rounds.every((round) => round && typeof round === 'object');
+        if (validPlan) this.setDraftPlan(run, normalizeArchitecturePlan(revisionText, run.instruction));
+        carbonConfirmedReady = validPlan && revised?.carbonConfirmedReady === true;
+        latestCarbonSummary = validPlan
+          ? typeof revised?.revisionSummary === 'string' ? revised.revisionSummary : run.plan!.summary
+          : 'Carbon 未返回完整的修订方案，保留上一版方案待复审。';
+        entry.carbonRevised = validPlan;
+        entry.carbonConfirmedReady = carbonConfirmedReady;
+        entry.carbonSummary = latestCarbonSummary;
+        this.emitTelemetry(run, 'planner', 'phase',
+          validPlan ? 'Carbon 已提交方案修订，等待 Astra 与 Claude 复审' : 'Carbon 修订未生成完整方案',
+          latestCarbonSummary);
+      }
+
+      run.planAuditHistory!.push(entry);
+      this.broadcastRun(run);
+    }
+
+    return false;
+  }
+
+  private async drivePipeline(
+    runId: string,
+    opts?: { forceAllowDestructive?: boolean },
+  ): Promise<void> {
+    if (this.activeAborts.has(runId)) {
+      return;
+    }
+
+    const abortController = new AbortController();
+    this.activeAborts.set(runId, abortController);
+    let resolveStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => { resolveStopped = resolve; });
+    this.pipelineStops.set(runId, stopped);
+    const signal = abortController.signal;
+    const budgetHook = (slotId: RoleSlotId) => this.consumeCallBudget(runId, slotId);
+    const failoverHook = (
+      slotId: RoleSlotId,
+      fromDesc: string,
+      toDesc: string,
+      errMsg: string,
+    ) => {
+      const latest = this.db.getRun(runId);
+      if (!latest) return;
+      this.emitTelemetry(
+        latest,
+        slotId,
+        'warning',
+        `🔄 故障自动转移：${fromDesc} → ${toDesc}`,
+        `主通道触发配额/限流或异常（${errMsg.slice(0, 300)}），已自动无缝切换至备选模型/通道重试。`,
+      );
+    };
+
+    try {
+      let run = this.mustGetRun(runId);
+
+      if (run.executionMode === 'workflow_graph') {
+        await executeWorkflowGraphRun(run, {
+          git: this.gitMgr, signal,
+          publish: (snapshot) => { if (!signal.aborted) this.broadcastRun(snapshot); },
+          read: () => this.mustGetRun(runId),
+          invoke: (turn) => this.invokeRunAgent(runId, {
+            ...turn, db: this.db, agyBridgeScriptPath: this.agyBridgeScriptPath, onBeforeInvoke: budgetHook,
+            onFailover: (from, to, error) => failoverHook(turn.slotId, from, to, error),
+          }),
+          modelName: (id) => this.db.resolveModelSpec(id).displayName,
+          memory: (snapshot, extraPinned) => buildProjectMemoryPromptBlock(this.db, snapshot.worktreePath,
+            snapshot.repoPath, [...new Set([...(snapshot.pinnedFiles ?? []), ...(extraPinned ?? [])])]),
+          log: (slot, kind, title, content, model) => this.emitTelemetry(this.mustGetRun(runId), slot, kind, title, content, model),
+          notify: (title, body) => this.emit('attention_needed', { runId, title, body }),
+          dequeue: () => this.dequeueNextQueuedMessageIntoRound(runId, signal),
+          hasQueuedMessages: () => this.getRunQueue(runId).length > 0,
+          merge: () => this.mergeRunToMainRepo(runId),
+          scrub: (value) => secretVault.scrubText(runId, value),
+        });
+        return;
+      }
+
+      // Route authorized SOP runs directly to the DeepSeek SOP Execution Pipeline
+      if (run.executionMode === 'deepseek_sop') {
+        const hasFollowUp = await this.driveDeepseekSopPipeline(
+          runId,
+          signal,
+          Boolean(opts?.forceAllowDestructive),
+          budgetHook,
+          failoverHook,
+        );
+        if (!hasFollowUp) return;
+        run = this.mustGetRun(runId);
+      }
+
+      // =========================================================================
+      // STAGE 1: Carbon Top-Level Architecture & Interface Contract Planning
+      // =========================================================================
+      const initialStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+      if (!run.plan) {
+        if (!initialStageCfg.enablePlanning) {
+          const passThroughPlan: ArchitecturePlan = {
+            summary: `直通执行计划：${run.instruction.slice(0, 80)}`,
+            architectureMarkdown: '本会话已按配置跳过 Stage 1 顶层规划，直接进入执行环节。',
+            interfaceContract: '严格遵循用户任务指令与项目既有代码契约。',
+            scopeBoundaries: {
+              backendPaths: ['backend', 'server', 'api'],
+              generalPaths: ['frontend', 'client', 'src', 'shared'],
+              sharedReadOnlyPaths: [],
+            },
+            rounds: [
+              {
+                roundIndex: 1,
+                title: 'Round 1 · 直通执行',
+                objective: run.instruction,
+                deepseekAutoTasks: [],
+                neonTasks: [run.instruction],
+                solBackendTasks: [run.instruction],
+                algorithmAuditFocus: ['核心逻辑正确性、边界条件与时间/空间复杂度'],
+                verificationCommands: [],
+                acceptanceChecklist: ['完整交付任务目标，禁止遗留 TODO/FIXME/Not implemented 占位代码'],
+              },
+            ],
+            globalRisksAndInvariants: ['保持输入边界校验与代码契约完整性'],
+          };
+          run.plan = passThroughPlan;
+          run.rounds = passThroughPlan.rounds.map((r) => ({
+            roundIndex: r.roundIndex,
+            title: r.title,
+            status: 'pending',
+            baseCommitSha: run.baselineSha,
+            crossReviews: [],
+          }));
+          run.currentRoundIndex = 0;
+          this.emitTelemetry(
+            run,
+            undefined,
+            'phase',
+            '已按本会话配置跳过 Stage 1 顶层规划（直通模式）',
+            `已直接生成 1 轮直通任务单，跳过规划与方案确认门禁。`,
+          );
+          this.broadcastRun(run);
+        } else {
+          run.status = 'planning';
+          run.activeStageSlot = 'planner';
+          const plannerSpec = this.db.resolveModelSpec(run.roleBindings.planner.modelSpecId);
+          run.statusMessage = `${plannerSpec.displayName} 正在扫描代码仓并制定顶层架构与接口契约...`;
+          this.broadcastRun(run);
+
+          const repoTree = this.gitMgr.buildRepoOverview(run.worktreePath);
+          const plannerMemoryBlock = buildProjectMemoryPromptBlock(
+            this.db,
+            run.worktreePath,
+            run.repoPath,
+            run.pinnedFiles,
+          );
+          const plannerPrompts = buildPlannerPrompts({
+            instruction: run.instruction,
+            topology: run.topology,
+            repoTree,
+            userFeedback: run.userPlanFeedback,
+            projectMemoryBlock: plannerMemoryBlock,
+          });
+
+          const planRes = await this.invokeRunAgent(runId, {
+            db: this.db,
+            agyBridgeScriptPath: this.agyBridgeScriptPath,
+            slotId: 'planner',
+            binding: run.roleBindings.planner,
+            purposeTag: 'stage1_plan',
+            cwd: run.worktreePath,
+            systemPrompt: plannerPrompts.systemPrompt,
+            userPrompt: plannerPrompts.userPrompt,
+            writable: false,
+            allowShellCommands: false,
+            attachments: run.attachments,
+            enableAutoFailover: run.switches.enableAutoFailover !== false,
+            onBeforeInvoke: budgetHook,
+            onFailover: (fromDesc, toDesc, errMsg) =>
+              failoverHook('planner', fromDesc, toDesc, errMsg),
+            signal,
+            onThought: (t) =>
+              this.emitTelemetry(run, 'planner', 'thought', `${plannerSpec.displayName} 架构思考`, t),
+            onToolCall: (n, d) =>
+              this.emitTelemetry(run, 'planner', 'tool_call', `${plannerSpec.displayName} 探查仓库: ${n}`, d),
+          });
+
+          signal.throwIfAborted();
+          run = this.mustGetRun(runId);
+          const parsedPlan = normalizeArchitecturePlan(secretVault.scrubText(runId, planRes.finalText), run.instruction);
+          run.planAuditHistory = [];
+          run.planConsensusPassed = undefined;
+          this.setDraftPlan(run, parsedPlan);
+
+          this.emitTelemetry(
+            run,
+            'planner',
+            'phase',
+            `${plannerSpec.displayName} 已输出顶层架构与契约 (共 ${parsedPlan.rounds.length} 轮里程碑)`,
+            `${parsedPlan.summary}\n\n契约预览:\n${parsedPlan.interfaceContract.slice(0, 800)}`,
+          );
+
+          this.broadcastRun(run);
+        }
+      }
+
+      const pendingPlanGate = initialStageCfg.enablePlanning && run.planAuditHistory !== undefined
+        && !run.checkpoints.some((checkpoint) => checkpoint.stageKey === 'plan_ready');
+      if (pendingPlanGate) {
+        if (initialStageCfg.enablePlanAudit && run.planConsensusPassed !== true) {
+          const passed = await this.auditPlanUntilConsensus(runId, signal, budgetHook, failoverHook);
+          signal.throwIfAborted();
+          run = this.mustGetRun(runId);
+          if (!passed) {
+            run.planConsensusPassed = false;
+            run.status = 'waiting_plan_approval';
+            run.activeStageSlot = 'auditor_algo_core';
+            run.statusMessage = `Carbon、Astra 与 Claude 经 ${run.planAuditHistory!.length} 轮方案严审仍未完全达成一致，已暂停请人工裁决放行或反馈重规划`;
+            this.broadcastRun(run);
+            this.emit('attention_needed', {
+              runId,
+              title: 'Stage 1B 方案会审待人工裁决',
+              body: run.statusMessage,
+            });
+            return;
+          }
+        }
+
+        this.markPlanReady(run);
+
+        if (run.switches.requirePlanApproval) {
+          run.status = 'waiting_plan_approval';
+          run.activeStageSlot = 'planner';
+          run.statusMessage = '顶层方案已就绪，等待人工确认放行（也可关闭“方案确认门禁”实现全自动直通）';
+          this.broadcastRun(run);
+          this.emit('attention_needed', {
+            runId: run.id,
+            title: 'Stage 1 架构方案待确认',
+            body: run.plan!.summary,
+          });
+          return;
+        }
+        this.broadcastRun(run);
+      }
+
+      // If Plan-Only session (enablePlanning=true and ALL downstream stages disabled), finish cleanly!
+      run = this.mustGetRun(runId);
+      const postPlanStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+      const planOnly =
+        postPlanStageCfg.enablePlanning &&
+        !postPlanStageCfg.enableMainExecution &&
+        !postPlanStageCfg.enableArchReview &&
+        !postPlanStageCfg.enableAlgoReview &&
+        !postPlanStageCfg.enableClaudeReview &&
+        !postPlanStageCfg.enableFinalAudit;
+      if (planOnly && !run.followUps?.length) {
+        signal.throwIfAborted();
+        if (!this.getRunQueue(runId).length || !await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+          run.status = 'completed_merged';
+          run.activeStageSlot = undefined;
+          run.statusMessage = '仅规划模式已完成：Stage 1 顶层架构方案与契约已生成（已跳过后续编码与审计环节）。';
+          this.emitTelemetry(
+            run,
+            'planner',
+            'phase',
+            '仅规划模式已完成',
+            '本会话仅开启了 Stage 1 规划环节，架构方案与契约已产出，流水线正常结束。',
+          );
+          this.broadcastRun(run);
+          return;
+        }
+      }
+
+      // =========================================================================
+      // STAGE 2 & STAGE 3: Round-by-Round Execution + Optional Cross-Review
+      // =========================================================================
+      run = this.mustGetRun(runId);
+      while (true) {
+        signal.throwIfAborted();
+        while (run.currentRoundIndex < run.plan!.rounds.length) {
+          run = this.mustGetRun(runId);
+          const roundStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+          const roundSpec = run.plan!.rounds[run.currentRoundIndex];
+          let roundRec = run.rounds[run.currentRoundIndex];
+
+          if (
+            !planOnly && !roundStageCfg.enableMainExecution &&
+            activeCodeReviewSlots(roundStageCfg).length === 0
+          ) {
+            roundRec.status = 'passed';
+            run.currentRoundIndex += 1;
+            this.broadcastRun(run);
+            continue;
+          }
+
+          const roundStartSha = await this.gitMgr.commitAll(
+            run.worktreePath,
+            `chore: baseline before round ${roundSpec.roundIndex}`,
+          );
+          signal.throwIfAborted();
+          if (roundRec.status === 'pending' && roundRec.crossReviews.length === 0) {
+            roundRec.baseCommitSha = roundStartSha;
+            this.broadcastRun(run);
+          }
+
+          let roundConverged = false;
+          const startAttempt = roundRec.crossReviews.length + 1;
+
+          for (
+            let attempt = startAttempt;
+            attempt <= run.switches.maxReviewLoopsPerRound;
+            attempt++
+          ) {
+            run = this.mustGetRun(runId);
+            const attemptStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+            roundRec = run.rounds[run.currentRoundIndex];
+            const previousReview =
+              roundRec.crossReviews.length > 0
+                ? roundRec.crossReviews[roundRec.crossReviews.length - 1]
+                : undefined;
+            const reworkFindings: ReviewFinding[] | undefined =
+              previousReview && (!previousReview.gatePassed ||
+                previousReview.consolidatedActionItems.some((finding) => finding.id.startsWith('steer-')))
+                ? previousReview.consolidatedActionItems
+                : undefined;
+
+            const execModeDesc = !attemptStageCfg.enableMainExecution
+              ? '仅审核模式'
+              : attemptStageCfg.executionStyle === 'lead_only'
+                ? '仅 Neon 单模型直出'
+                : attemptStageCfg.executionStyle === 'builder_only'
+                  ? '仅 Sol 单模型直出'
+                  : run.topology === 'scheme_a'
+                    ? '方案 A: Neon 指挥 Sol'
+                    : '方案 B (Neon + Sol 并行分治)';
+
+            run.status = 'executing_round';
+            roundRec.status = reworkFindings ? 'reworking' : 'executing';
+            run.activeStageSlot = attemptStageCfg.enableMainExecution && attemptStageCfg.executionStyle === 'builder_only'
+              ? 'backend_builder'
+              : 'executor_lead';
+            run.statusMessage = reworkFindings
+              ? `${roundSpec.title} · 第 ${attempt} 轮整改修复中 (${execModeDesc})...`
+              : `${roundSpec.title} · 正在编码执行 (${execModeDesc})...`;
+            this.broadcastRun(run);
+
+            const logAdapter = (
+              slotId: RoleSlotId,
+              kind: TelemetryEvent['kind'],
+              title: string,
+              content: string,
+            ) => {
+              const latest = this.mustGetRun(runId);
+              latest.activeStageSlot = slotId;
+              this.emitTelemetry(latest, slotId, kind, title, content);
+            };
+
+            const activeFollowUps = (run.followUps ?? []).filter(
+              (f) => f.roundIndex === roundSpec.roundIndex,
+            );
+            const attachments = [...(run.attachments ?? []), ...activeFollowUps.flatMap((f) => f.attachments ?? [])];
+            const roundAttachments = attachments.length ? attachments : undefined;
+            const roundPinnedFiles = [...new Set([
+              ...(run.pinnedFiles ?? []),
+              ...activeFollowUps.flatMap((f) => f.pinnedFiles ?? []),
+            ])];
+            const roundMemoryBlock = buildProjectMemoryPromptBlock(
+              this.db,
+              run.worktreePath,
+              run.repoPath,
+              roundPinnedFiles,
+            );
+
+            const createOnDemandDeepseekTool: DeepseekToolFactory | undefined =
+              run.switches.enableDeepseekAutoChore !== false && run.roleBindings.auto_chore
+                ? (caller) => async ({ task, targetPaths, readOnly }) => {
+                    signal.throwIfAborted();
+                    const latest = this.mustGetRun(runId);
+                    const binding = latest.roleBindings.auto_chore;
+                    if (latest.switches.enableDeepseekAutoChore === false || !binding) {
+                      throw new Error('DeepSeek automation tool is disabled for this role or run.');
+                    }
+
+                    const writable = caller.writable && !readOnly;
+                    const allowShellCommands = caller.allowShellCommands && !readOnly;
+                    const targets = targetPaths?.map((target) => {
+                      if (!target.trim() || path.isAbsolute(target)) {
+                        throw new Error('DeepSeek target paths must be relative to the current worktree.');
+                      }
+                      const { rel } = resolveSafePath(caller.cwd, target.trim());
+                      if (!rel) throw new Error('DeepSeek target paths must name a file or directory below the worktree root.');
+                      if (writable) assertWriteAllowed(rel, caller);
+                      return rel;
+                    });
+                    const allowedWritePrefixes = targets?.length ? targets : caller.allowedWritePrefixes;
+                    const blockedWritePrefixes = caller.blockedWritePrefixes;
+                    const chorePrompts = buildDeepseekAutoChorePrompts({
+                      plan: latest.plan!,
+                      round: roundSpec,
+                      task,
+                      writable,
+                      allowedWritePrefixes,
+                      blockedWritePrefixes,
+                    });
+
+                    const title = '⚡ 主环节按需触发 DeepSeek 自动化工具';
+                    this.emitTelemetry(latest, 'auto_chore', 'tool_call', title, task);
+                    const choreRes = await this.invokeRunAgent(runId, {
+                      db: this.db,
+                      agyBridgeScriptPath: this.agyBridgeScriptPath,
+                      slotId: 'auto_chore',
+                      binding,
+                      purposeTag: 'auto_chore_deepseek',
+                      cwd: caller.cwd,
+                      ...chorePrompts,
+                      writable,
+                      allowShellCommands,
+                      allowedWritePrefixes,
+                      blockedWritePrefixes,
+                      attachments: roundAttachments,
+                      enableAutoFailover: latest.switches.enableAutoFailover !== false,
+                      onBeforeInvoke: budgetHook,
+                      onFailover: (fromDesc, toDesc, errMsg) => failoverHook('auto_chore', fromDesc, toDesc, errMsg),
+                      signal,
+                      onThought: (t) => this.emitTelemetry(latest, 'auto_chore', 'thought', 'DeepSeek 自动化思考', t),
+                      onToolCall: (n, d) => this.emitTelemetry(latest, 'auto_chore', 'tool_call', `DeepSeek 工具: ${n}`, d),
+                    });
+
+                    signal.throwIfAborted();
+                    const updated = this.mustGetRun(runId);
+                    const receipt = secretVault.scrubText(runId, choreRes.finalText);
+                    const record = updated.rounds.find((item) => item.roundIndex === roundSpec.roundIndex)!;
+                    record.autoChoreSummary = [record.autoChoreSummary, receipt].filter(Boolean).join('\n\n');
+                    this.emitTelemetry(updated, 'auto_chore', 'phase', 'DeepSeek 自动化工具已完成', receipt);
+                    this.broadcastRun(updated);
+                    return receipt;
+                  }
+                : undefined;
+
+            if (attemptStageCfg.enableMainExecution || (planOnly && activeFollowUps.length > 0)) {
+              const directScope = { cwd: run.worktreePath, writable: true, allowShellCommands: true };
+              if (attemptStageCfg.executionStyle === 'collaborative') {
+                if (run.topology === 'scheme_a') {
+                  await executeTopologyBRound({
+                    invokeDeepseekTool: createOnDemandDeepseekTool?.(directScope),
+                    onUsage: this.observeRunUsage(runId),
+                    run,
+                    round: roundSpec,
+                    roundRecord: roundRec,
+                    reworkFindings,
+                    projectMemoryBlock: roundMemoryBlock,
+                    attachments: roundAttachments,
+                    db: this.db,
+                    gitMgr: this.gitMgr,
+                    agyBridgeScriptPath: this.agyBridgeScriptPath,
+                    onBeforeInvoke: budgetHook,
+                    onFailover: failoverHook,
+                    signal,
+                    emitLog: logAdapter,
+                  });
+                } else {
+                  await executeTopologyARound({
+                    createOnDemandDeepseekTool,
+                    onUsage: this.observeRunUsage(runId),
+                    run,
+                    round: roundSpec,
+                    roundRecord: roundRec,
+                    reworkFindings,
+                    projectMemoryBlock: roundMemoryBlock,
+                    attachments: roundAttachments,
+                    db: this.db,
+                    gitMgr: this.gitMgr,
+                    agyBridgeScriptPath: this.agyBridgeScriptPath,
+                    onBeforeInvoke: budgetHook,
+                    onFailover: failoverHook,
+                    signal,
+                    emitLog: logAdapter,
+                  });
+                }
+              } else {
+                // Single-model direct execution: lead_only (Neon) or builder_only (Sol)
+                const targetSlot: 'executor_lead' | 'backend_builder' =
+                  attemptStageCfg.executionStyle === 'builder_only'
+                    ? 'backend_builder'
+                    : 'executor_lead';
+                const targetBinding = run.roleBindings[targetSlot];
+                const targetSpec = this.db.resolveModelSpec(targetBinding.modelSpecId);
+                run.activeStageSlot = targetSlot;
+                run.statusMessage = reworkFindings
+                  ? `${roundSpec.title} · ${targetSpec.displayName} 单模型直出整改中...`
+                  : `${roundSpec.title} · ${targetSpec.displayName} 单模型直出编码中...`;
+                this.broadcastRun(run);
+
+                const directPrompts = buildSingleDirectExecPrompts({
+                  instruction: run.instruction,
+                  plan: run.plan!,
+                  round: roundSpec,
+                  targetSlot,
+                  enableDeepseekTool: Boolean(createOnDemandDeepseekTool),
+                  reworkFindings,
+                  projectMemoryBlock: roundMemoryBlock,
+                });
+
+                const directRes = await this.invokeRunAgent(runId, {
+                  db: this.db,
+                  agyBridgeScriptPath: this.agyBridgeScriptPath,
+                  slotId: targetSlot,
+                  binding: targetBinding,
+                  purposeTag: 'single_direct_exec',
+                  ...directScope,
+                  invokeDeepseekTool: createOnDemandDeepseekTool?.(directScope),
+                  systemPrompt: directPrompts.systemPrompt,
+                  userPrompt: directPrompts.userPrompt,
+                  attachments: roundAttachments,
+                  extraEnv: secretVault.getEnvForRun(run.id),
+                  enableAutoFailover: run.switches.enableAutoFailover !== false,
+                  onBeforeInvoke: budgetHook,
+                  onFailover: (fromDesc, toDesc, errMsg) =>
+                    failoverHook(targetSlot, fromDesc, toDesc, errMsg),
+                  signal,
+                  onThought: (t) =>
+                    logAdapter(targetSlot, 'thought', `${targetSpec.displayName} 直出编码思考`, t),
+                  onToolCall: (n, d) =>
+                    logAdapter(targetSlot, 'tool_call', `${targetSpec.displayName} 工具: ${n}`, d),
+                });
+
+                this.emitTelemetry(
+                  run,
+                  targetSlot,
+                  'phase',
+                  `${targetSpec.displayName} 单模型直出已完成`,
+                  directRes.finalText.slice(0, 1200),
+                );
+
+                roundRec.directExecSummary = directRes.finalText;
+              }
+            }
+
+            signal.throwIfAborted();
+            // Persist Scheme A/B/Direct execution summaries while preserving any live user binding/switch edits
+            const capturedSchemeA = roundRec.schemeASummaries;
+            const capturedDispatches = roundRec.commanderDispatches;
+            const capturedDirect = roundRec.directExecSummary;
+            run = this.mustGetRun(runId);
+            roundRec = run.rounds[run.currentRoundIndex];
+            if (capturedSchemeA) roundRec.schemeASummaries = capturedSchemeA;
+            if (capturedDispatches) roundRec.commanderDispatches = capturedDispatches;
+            if (capturedDirect) roundRec.directExecSummary = capturedDirect;
+            this.broadcastRun(run);
+
+            // Optional Automated Verification Commands
+            let verificationOutput = '（自动验证开关已关闭）';
+            if (run.switches.runVerificationCommands && roundSpec.verificationCommands.length > 0) {
+              const ver = await runShellVerification(
+                roundSpec.verificationCommands,
+                run.worktreePath,
+              );
+              signal.throwIfAborted();
+              verificationOutput = ver.combinedOutput;
+              this.emitTelemetry(
+                run,
+                'executor_lead',
+                ver.passed ? 'command' : 'warning',
+                ver.passed ? '本轮本地构建/测试校验通过' : '本轮验证命令返回非零退出码',
+                verificationOutput,
+              );
+            }
+
+            // Sisyphus Anti-Half-Baked Completion Guard: scan changed files for unimplemented stubs
+            const { changedFiles: roundChangedFiles } = await this.gitMgr.captureDiffAgainst(
+              run.worktreePath,
+              roundRec.baseCommitSha,
+            );
+            signal.throwIfAborted();
+            const stubHits = scanStubsInChangedFiles(run.worktreePath, roundChangedFiles);
+            if (stubHits.length > 0) {
+              const stubReport =
+                `[SISYPHUS COMPLETION GUARD] 检测到 ${stubHits.length} 处未实现占位/存根代码（严格门禁下禁止半成品放行）：\n` +
+                stubHits.map((h) => `- ${h}`).join('\n');
+              verificationOutput = `${verificationOutput}\n\n${stubReport}`;
+              this.emitTelemetry(
+                run,
+                'executor_lead',
+                'warning',
+                `⚠️ Sisyphus 完备度检查发现 ${stubHits.length} 处未实现占位代码`,
+                stubReport,
+              );
+            }
+
+            // STAGE 3: Configurable Clean-Room Cross-Review (Carbon × Astra / Single / Skipped)
+            run = this.mustGetRun(runId);
+            const reviewStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+            roundRec = run.rounds[run.currentRoundIndex];
+
+            const reviewSlots = activeCodeReviewSlots(reviewStageCfg);
+            if (reviewSlots.length === 0) {
+              const checkpointSha = await this.gitMgr.commitAll(
+                run.worktreePath,
+                `feat(round-${roundSpec.roundIndex}): direct checkpoint (Stage 3 review skipped)`,
+              );
+              signal.throwIfAborted();
+              roundRec.status = 'passed';
+              roundRec.latestCommitSha = checkpointSha;
+              run.checkpoints.push({
+                stageKey: `round_${roundSpec.roundIndex}_done`,
+                label: `Round ${roundSpec.roundIndex} 执行完成快照`,
+                gitSha: checkpointSha,
+                roundIndex: roundSpec.roundIndex,
+                timestamp: new Date().toISOString(),
+              });
+              this.emitTelemetry(
+                run,
+                undefined,
+                'phase',
+                `Round ${roundSpec.roundIndex} 已按本会话配置跳过 Stage 3 交叉会审`,
+                `已自动提交本轮工作区检查点 (${checkpointSha.slice(0, 8)}) 并推进至下一阶段。`,
+              );
+              this.broadcastRun(run);
+              roundConverged = true;
+              break;
+            }
+
+            run.status = 'cross_reviewing';
+            roundRec.status = 'cross_reviewing';
+            run.activeStageSlot = reviewSlots.includes('auditor_algo_core') ? 'auditor_algo_core' : reviewSlots[0];
+            run.statusMessage = `${roundSpec.title} · 正在净室评审本轮 Diff（${codeReviewLabel(reviewSlots)}）...`;
+            this.broadcastRun(run);
+
+            const crossReview = await runCleanRoomDualCrossReview({
+              onUsage: this.observeRunUsage(runId),
+              run,
+              round: roundSpec,
+              attempt,
+              baseSha: roundRec.baseCommitSha,
+              verificationOutput,
+              projectMemoryBlock: roundMemoryBlock,
+              enableArchReview: reviewStageCfg.enableArchReview,
+              enableAlgoReview: reviewStageCfg.enableAlgoReview,
+              enableClaudeReview: reviewStageCfg.enableClaudeReview,
+              db: this.db,
+              gitMgr: this.gitMgr,
+              agyBridgeScriptPath: this.agyBridgeScriptPath,
+              onBeforeInvoke: budgetHook,
+              onFailover: failoverHook,
+              signal,
+              emitLog: logAdapter,
+            });
+            signal.throwIfAborted();
+
+            // Reload latest run in case user toggled switches mid-review
+            run = this.mustGetRun(runId);
+            const liveRecord = run.rounds[run.currentRoundIndex];
+            liveRecord.crossReviews.push(crossReview);
+
+            if (crossReview.gatePassed) {
+              const reviewerLabel = [crossReview.carbonReport, crossReview.astraReport, crossReview.claudeReport]
+                .flatMap((report) => report && !report.skipped ? [report.modelDisplayName] : []).join(' & ');
+              const approvedSha = await this.gitMgr.commitAll(
+                run.worktreePath,
+                `feat(round-${roundSpec.roundIndex}): reviewed by ${reviewerLabel}`,
+              );
+              signal.throwIfAborted();
+              crossReview.gitCheckpointSha = approvedSha;
+              liveRecord.status = 'passed';
+              liveRecord.latestCommitSha = approvedSha;
+              run.checkpoints.push({
+                stageKey: `round_${roundSpec.roundIndex}_done`,
+                label: `Round ${roundSpec.roundIndex} ${codeReviewLabel(reviewSlots)}通过快照`,
+                gitSha: approvedSha,
+                roundIndex: roundSpec.roundIndex,
+                timestamp: new Date().toISOString(),
+              });
+              this.broadcastRun(run);
+              roundConverged = true;
+              break;
+            }
+
+            this.broadcastRun(run);
+          }
+
+          if (!roundConverged) {
+            run = this.mustGetRun(runId);
+            run.rounds[run.currentRoundIndex].status = 'paused_escalation';
+            run.status = 'waiting_human_arbitration';
+            run.statusMessage = `${roundSpec.title} 连续 ${run.switches.maxReviewLoopsPerRound} 轮交叉审核仍存在阻断分歧，已挂起等待人工拍板或切换模型重试`;
+            this.broadcastRun(run);
+            this.emit('attention_needed', {
+              runId: run.id,
+              title: '交叉审核未收敛，等待人工裁决',
+              body: run.statusMessage,
+            });
+            return;
+          }
+
+          run = this.mustGetRun(runId);
+          run.currentRoundIndex += 1;
+          this.broadcastRun(run);
+        }
+
+        if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+          run = this.mustGetRun(runId);
+          continue;
+        }
+
+        // =========================================================================
+        // STAGE 4: Optional Final Holistic Core & Algorithm Release Audit (Astra)
+        // =========================================================================
+        run = this.mustGetRun(runId);
+        const finalStageCfg = normalizeStageConfig(run.stageConfig, run.switches);
+        const { diffPatch: fullDiff, changedFiles: finalChangedFiles } =
+          await this.gitMgr.captureDiffAgainst(run.worktreePath, run.baselineSha);
+        signal.throwIfAborted();
+        run.finalDiffPatch = fullDiff;
+        run.finalChangedFiles = finalChangedFiles;
+
+        if (!finalStageCfg.enableFinalAudit) {
+          if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+            run = this.mustGetRun(runId);
+            continue;
+          }
+          this.emitTelemetry(
+            run,
+            undefined,
+            'phase',
+            '已按本会话配置跳过 Stage 4 终局审计',
+            `累计变更 ${finalChangedFiles.length} 个文件，直接进入交付结算阶段。`,
+          );
+
+          const sopSuggestion = recordRunAndCheckSopTrigger(this.db, run);
+          if (sopSuggestion) {
+            run.sopSuggestion = sopSuggestion;
+            this.emitTelemetry(
+              run,
+              'auto_chore',
+              'phase',
+              `💡 检测到重复任务模式（第 ${sopSuggestion.occurrenceCount} 次）：${sopSuggestion.sopName}`,
+              `该类任务已重复出现 ${sopSuggestion.occurrenceCount} 次，中台已通过多轨迹对比自动提炼通用参数槽位与历史防坑护栏；可在界面一键授权后续直派 DeepSeek 执行。`,
+            );
+          }
+
+          if (finalChangedFiles.length === 0) {
+            run.status = 'completed_merged';
+            run.activeStageSlot = undefined;
+            run.statusMessage = '已按本会话配置执行完毕（工作区无新增文件变更）。';
+            this.broadcastRun(run);
+          } else if (run.switches.autoMergeOnPass) {
+            this.broadcastRun(run);
+            await this.mergeRunToMainRepo(run.id);
+            signal.throwIfAborted();
+            this.emit('attention_needed', {
+              runId: run.id,
+              title: '任务已按本会话配置自动闭环并合并！',
+              body: run.instruction.slice(0, 80),
+            });
+          } else {
+            run.status = 'ready_to_merge';
+            run.activeStageSlot = undefined;
+            run.statusMessage =
+              '本会话已按配置完成（已跳过 Stage 4 终局审计）！请审阅最终变更并点击「一键合并回主分支」。';
+            this.broadcastRun(run);
+            this.emit('attention_needed', {
+              runId: run.id,
+              title: '本会话执行完成，待合并确认',
+              body: run.instruction.slice(0, 80),
+            });
+          }
+          if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+            run = this.mustGetRun(runId);
+            continue;
+          }
+          break;
+        }
+
+        run.status = 'final_auditing';
+        run.activeStageSlot = 'auditor_algo_core';
+        const finalAuditorSpec = this.db.resolveModelSpec(
+          run.roleBindings.auditor_algo_core.modelSpecId,
+        );
+        run.statusMessage = `${finalAuditorSpec.displayName} 正在执行全量累计 Diff 终局核心与算法签发审计...`;
+        this.broadcastRun(run);
+
+        const finalMemoryBlock = buildProjectMemoryPromptBlock(
+          this.db,
+          run.worktreePath,
+          run.repoPath,
+          run.pinnedFiles,
+        );
+        const finalPrompts = buildFinalAstraAuditPrompts({
+          instruction: run.instruction,
+          plan: run.plan!,
+          fullDiffPatch: fullDiff,
+          projectMemoryBlock: finalMemoryBlock,
+        });
+
+        const finalAuditRes = await this.invokeRunAgent(runId, {
+          db: this.db,
+          agyBridgeScriptPath: this.agyBridgeScriptPath,
+          slotId: 'auditor_algo_core',
+          binding: run.roleBindings.auditor_algo_core,
+          purposeTag: 'final_audit_astra',
+          cwd: run.worktreePath,
+          systemPrompt: finalPrompts.systemPrompt,
+          userPrompt: finalPrompts.userPrompt,
+          writable: false,
+          allowShellCommands: false,
+          ephemeralCleanRoom: true,
+          enableAutoFailover: run.switches.enableAutoFailover !== false,
+          onBeforeInvoke: budgetHook,
+          onFailover: (fromDesc, toDesc, errMsg) =>
+            failoverHook('auditor_algo_core', fromDesc, toDesc, errMsg),
+          signal,
+          onThought: (t) =>
+            this.emitTelemetry(
+              run,
+              'auditor_algo_core',
+              'thought',
+              `${finalAuditorSpec.displayName} 终局审计思考`,
+              t,
+            ),
+        });
+        signal.throwIfAborted();
+
+        const parsedFinal = extractJsonObject<Partial<FinalAuditReport>>(finalAuditRes.finalText, {
+          passed: true,
+          executiveSummary: finalAuditRes.finalText.slice(0, 600),
+        });
+
+        run = this.mustGetRun(runId);
+        run.finalDiffPatch = fullDiff;
+        run.finalChangedFiles = finalChangedFiles;
+        run.finalAudit = {
+          timestamp: new Date().toISOString(),
+          auditorModel: finalAuditorSpec.displayName,
+          passed: parsedFinal.passed ?? true,
+          executiveSummary: parsedFinal.executiveSummary || '终局审计完成',
+          algorithmicComplexityVerdict:
+            parsedFinal.algorithmicComplexityVerdict || '复杂度与性能边界符合架构预期',
+          securityAndConcurrencyVerdict:
+            parsedFinal.securityAndConcurrencyVerdict || '未发现高危并发与安全隐患',
+          residualRisks: Array.isArray(parsedFinal.residualRisks) ? parsedFinal.residualRisks : [],
+        };
+
+        this.emitTelemetry(
+          run,
+          'auditor_algo_core',
+          'audit',
+          `${finalAuditorSpec.displayName} 出具终局算法与核心安全签发报告`,
+          run.finalAudit.executiveSummary,
+        );
+        signal.throwIfAborted();
+        if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+          run = this.mustGetRun(runId);
+          continue;
+        }
+
+        // Record intent fingerprint & check repetition trigger for standard runs
+        const sopSuggestion = recordRunAndCheckSopTrigger(this.db, run);
+        if (sopSuggestion) {
+          run.sopSuggestion = sopSuggestion;
+          this.emitTelemetry(
+            run,
+            'auto_chore',
+            'phase',
+            `💡 检测到重复任务模式（第 ${sopSuggestion.occurrenceCount} 次）：${sopSuggestion.sopName}`,
+            `该类任务已重复出现 ${sopSuggestion.occurrenceCount} 次，中台已通过多轨迹对比自动提炼通用参数槽位与历史防坑护栏；可在界面一键授权后续直派 DeepSeek 执行。`,
+          );
+        }
+
+        // Check Toggle Switch: autoMergeOnPass
+        if (run.switches.autoMergeOnPass && run.finalAudit.passed) {
+          this.broadcastRun(run);
+          await this.mergeRunToMainRepo(run.id);
+          signal.throwIfAborted();
+          this.emit('attention_needed', {
+            runId: run.id,
+            title: '任务全自动闭环完成并已合并！',
+            body: run.instruction.slice(0, 80),
+          });
+        } else {
+          run.status = 'ready_to_merge';
+          run.activeStageSlot = undefined;
+          run.statusMessage =
+            '全流程交叉审核与终局算法审计已通过！请审阅最终变更并点击「一键合并回主分支」。';
+          this.broadcastRun(run);
+          this.emit('attention_needed', {
+            runId: run.id,
+            title: '研发与双审全部通过，待合并确认',
+            body: run.finalAudit.executiveSummary,
+          });
+        }
+        if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) {
+          run = this.mustGetRun(runId);
+          continue;
+        }
+        break;
+      }
+    } catch (err: unknown) {
+      if (signal.aborted) return;
+      const latest = this.db.getRun(runId);
+      if (!latest) return;
+      if (err instanceof BudgetExceededError) {
+        latest.status = 'paused';
+        latest.errorMessage = undefined;
+        latest.statusMessage = err.message;
+        this.emitTelemetry(
+          latest,
+          latest.activeStageSlot,
+          'warning',
+          `🛡️ 单任务调用预算熔断 (${latest.agentCallCount ?? 0}/${err.limit})`,
+          err.message,
+        );
+        this.broadcastRun(latest);
+        this.emit('attention_needed', {
+          runId: latest.id,
+          title: '触发单任务调用预算熔断上限',
+          body: err.message,
+        });
+        return;
+      }
+      if (latest.status === 'paused' || latest.status === 'cancelled') {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      latest.status = 'failed';
+      latest.errorMessage = msg;
+      latest.statusMessage = `执行中断：${msg.slice(0, 140)}`;
+      this.emitTelemetry(latest, latest.activeStageSlot, 'error', '阶段执行异常中断', msg);
+      this.broadcastRun(latest);
+    } finally {
+      if (this.activeAborts.get(runId) === abortController) this.activeAborts.delete(runId);
+      if (this.pipelineStops.get(runId) === stopped) this.pipelineStops.delete(runId);
+      resolveStopped();
+      if (this.steeringRunIds.has(runId)) {
+        queueMicrotask(() => {
+          if (!this.steeringRunIds.has(runId)) return;
+          void this.applyPendingSteersAndRestart(runId).catch((error: unknown) => {
+            const run = this.db.getRun(runId);
+            if (run) this.emitTelemetry(run, undefined, 'error', '中途插话恢复失败', String(error));
+          });
+        });
+        return;
+      }
+      try {
+        const finalRun = this.db.getRun(runId);
+        if (
+          !finalRun ||
+          (!this.startingFollowUps.has(runId) && !this.getRunQueue(runId).length &&
+            ['completed_merged', 'failed', 'cancelled', 'reverted'].includes(finalRun.status))
+        ) {
+          secretVault.clearRun(runId);
+        }
+      } catch {
+        // DB may already be closed during app/test teardown
+        secretVault.clearRun(runId);
+      }
+    }
+  }
+
+  private observeRunUsage(runId: string): RoleUsageObserver {
+    return (usage, agent, stage, startedAtMs) => {
+      const run = this.db.getRun(runId);
+      if (!run) return;
+      run.usageMetrics = aggregateRunUsage(run.usageMetrics, usage, {
+        stage, agent, startedAtMs, durationMs: usage.durationMs ?? 0,
+        ttftMs: usage.ttftMs, outputTokens: usage.outputTokens, tokPerSec: usage.tokPerSec,
+      });
+      this.broadcastRun(run);
+    };
+  }
+
+  private invokeRunAgent(runId: string, opts: RoleTurnOptions) {
+    return invokeRoleAgent({ ...opts, onUsage: this.observeRunUsage(runId) });
+  }
+
+  private consumeCallBudget(runId: string, slotId: RoleSlotId): void {
+    const run = this.mustGetRun(runId);
+    const maxCap = Math.max(1, Number(run.switches.maxAgentCallsPerRun ?? 36));
+    const currentCount = run.agentCallCount ?? 0;
+    if (currentCount >= maxCap) {
+      throw new BudgetExceededError(maxCap);
+    }
+    run.agentCallCount = currentCount + 1;
+    run.callsBySlot = {
+      ...(run.callsBySlot || {}),
+      [slotId]: (run.callsBySlot?.[slotId] ?? 0) + 1,
+    };
+    this.broadcastRun(run);
+  }
+
+  /**
+   * Universal DeepSeek SOP Execution Pipeline:
+   * 1) Phase 1: DeepSeek executes non-destructive SOP steps (with 1 retry + Carbon/Neon fallback escalation).
+   * 2) Gate A: Mandatory Astra Pre-Action Verification Gate before ANY irreversible/destructive step.
+   * 3) Destructive/irreversible step execution only after Astra approves (or human force-passes).
+   * 4) Gate B: Carbon × Astra Post-SOP Dual Audit verifying completeness, guards & cleanup, updating SOP stats.
+   */
+  private async driveDeepseekSopPipeline(
+    runId: string,
+    signal: AbortSignal,
+    forceAllowDestructive: boolean,
+    budgetHook: (slotId: RoleSlotId) => void,
+    failoverHook: (slotId: RoleSlotId, fromDesc: string, toDesc: string, errMsg: string) => void,
+  ): Promise<boolean> {
+    let run = this.mustGetRun(runId);
+    let sop =
+      (run.matchedSopId ? this.db.getSopPlaybook(run.matchedSopId) : null) ||
+      synthesizeSopFromRun(run, true);
+
+    // Track SOP usage count
+    sop = this.db.upsertSopPlaybook({
+      ...sop,
+      occurrenceCount: Math.max(1, sop.occurrenceCount) + 1,
+    });
+
+    const nonDestructiveSteps = sop.steps.filter((s) => !s.isDestructive);
+    const destructiveSteps = sop.steps.filter((s) => Boolean(s.isDestructive));
+    const secretEnv = secretVault.getEnvForRun(run.id);
+
+    const choreBinding = run.roleBindings.auto_chore;
+    const choreSpec = this.db.resolveModelSpec(choreBinding.modelSpecId);
+    const astraSpec = this.db.resolveModelSpec(run.roleBindings.auditor_algo_core.modelSpecId);
+    const carbonSpec = this.db.resolveModelSpec(run.roleBindings.reviewer_arch.modelSpecId);
+
+    let phase1Output = '';
+    let hadEscalation = false;
+
+    // =========================================================================
+    // PHASE 1: Non-Destructive SOP Steps via DeepSeek
+    // =========================================================================
+    if (!forceAllowDestructive) {
+      run.status = 'executing_round';
+      run.activeStageSlot = 'auto_chore';
+      run.statusMessage = `⚡ DeepSeek (${choreSpec.displayName}) 正在按 SOP v${sop.version} 执行常规步骤...`;
+      this.broadcastRun(run);
+
+      const pitfallsSection =
+        sop.pitfallsAndGuards && sop.pitfallsAndGuards.length > 0
+          ? `历史防坑护栏（必须严格遵守，禁止重犯）：\n${sop.pitfallsAndGuards.map((g, i) => `${i + 1}. ${g}`).join('\n')}`
+          : '';
+
+      const sopMemoryBlock = buildProjectMemoryPromptBlock(
+        this.db,
+        run.worktreePath,
+        run.repoPath,
+        run.pinnedFiles,
+      );
+      const nonDestructivePrompt = [
+        `你正在执行已授权的通用标准作业程序 (SOP)：${sop.name} (v${sop.version} · ${sop.evolutionStage.toUpperCase()})`,
+        `用户任务指令（敏感凭据已脱敏为 $HUB_SECRET_* 环境变量）：\n${run.instruction}`,
+        run.userPlanFeedback ? `人工补充指导意见：\n${run.userPlanFeedback}` : '',
+        sopMemoryBlock,
+        pitfallsSection,
+        `本阶段仅执行以下常规/可逆步骤（严禁提前执行高危/不可逆收尾操作）：`,
+        ...nonDestructiveSteps.map((s, i) => `${i + 1}. [${s.title}] ${s.action}`),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      let lastErr: Error | null = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const res = await this.invokeRunAgent(runId, {
+            db: this.db,
+            agyBridgeScriptPath: this.agyBridgeScriptPath,
+            slotId: 'auto_chore',
+            binding: choreBinding,
+            purposeTag: 'sop_execute_non_destructive',
+            cwd: run.worktreePath,
+            systemPrompt:
+              '你是 Trio的 DeepSeek 通用 SOP 执行引擎。严格按常规步骤和历史防坑护栏执行，使用内存环境变量 $HUB_SECRET_* 访问凭据，禁止打印明文密码，禁止越权执行高危/不可逆步骤。',
+            userPrompt: nonDestructivePrompt,
+            writable: true,
+            allowShellCommands: true,
+            attachments: run.attachments,
+            extraEnv: secretEnv,
+            enableAutoFailover: run.switches.enableAutoFailover !== false,
+            onBeforeInvoke: budgetHook,
+            onFailover: (fromDesc, toDesc, errMsg) =>
+              failoverHook('auto_chore', fromDesc, toDesc, errMsg),
+            signal,
+            onThought: (t) =>
+              this.emitTelemetry(run, 'auto_chore', 'thought', `${choreSpec.displayName} SOP 思考`, t),
+            onToolCall: (n, d) =>
+              this.emitTelemetry(run, 'auto_chore', 'tool_call', `${choreSpec.displayName} 执行: ${n}`, d),
+          });
+          phase1Output = res.finalText;
+          lastErr = null;
+          break;
+        } catch (err: unknown) {
+          if (signal.aborted || err instanceof BudgetExceededError) throw err;
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          if (attempt === 1) {
+            this.emitTelemetry(
+              run,
+              'auto_chore',
+              'warning',
+              `${choreSpec.displayName} SOP 第 1 次执行失败，自动重试 1 次`,
+              lastErr.message,
+            );
+          }
+        }
+      }
+
+      if (lastErr) {
+        hadEscalation = true;
+        sop = this.db.upsertSopPlaybook({
+          ...sop,
+          stats: {
+            ...sop.stats,
+            failCount: (sop.stats?.failCount ?? 0) + 1,
+          },
+        });
+
+        const reason = lastErr.message;
+        run = this.mustGetRun(runId);
+        run.sopEscalatedFromDeepseek = { reason };
+        run.activeStageSlot = 'planner';
+        run.statusMessage = `⚠️ DeepSeek SOP 遇阻，已暂停高危步骤并升级至 Carbon + Neon 排障恢复...`;
+        this.emitTelemetry(
+          run,
+          'auto_chore',
+          'warning',
+          '⚠️ DeepSeek SOP 执行遇阻，已紧急暂停后续高危步骤并升级至 Carbon + Neon 排障',
+          reason,
+        );
+        this.broadcastRun(run);
+
+        const plannerSpec = this.db.resolveModelSpec(run.roleBindings.planner.modelSpecId);
+        const diagRes = await this.invokeRunAgent(runId, {
+          db: this.db,
+          agyBridgeScriptPath: this.agyBridgeScriptPath,
+          slotId: 'planner',
+          binding: run.roleBindings.planner,
+          purposeTag: 'sop_escalation_diagnose',
+          cwd: run.worktreePath,
+          systemPrompt: '你是 Carbon 架构与工程诊断专家。分析 DeepSeek SOP 失败根因并给出最小恢复方案。',
+          userPrompt: `SOP: ${sop.name} (v${sop.version})\n任务: ${run.instruction}\nDeepSeek 报错: ${reason}`,
+          writable: false,
+          allowShellCommands: false,
+          extraEnv: secretEnv,
+          enableAutoFailover: run.switches.enableAutoFailover !== false,
+          onBeforeInvoke: budgetHook,
+          onFailover: (fromDesc, toDesc, errMsg) =>
+            failoverHook('planner', fromDesc, toDesc, errMsg),
+          signal,
+        });
+        this.emitTelemetry(
+          run,
+          'planner',
+          'phase',
+          `${plannerSpec.displayName} 已完成异常根因诊断`,
+          diagRes.finalText,
+        );
+
+        run = this.mustGetRun(runId);
+        run.activeStageSlot = 'executor_lead';
+        const neonSpec = this.db.resolveModelSpec(run.roleBindings.executor_lead.modelSpecId);
+        run.statusMessage = `${neonSpec.displayName} 正在按 Carbon 诊断方案修复并恢复执行...`;
+        this.broadcastRun(run);
+
+        const recoverRes = await this.invokeRunAgent(runId, {
+          db: this.db,
+          agyBridgeScriptPath: this.agyBridgeScriptPath,
+          slotId: 'executor_lead',
+          binding: run.roleBindings.executor_lead,
+          purposeTag: 'sop_escalation_recover',
+          cwd: run.worktreePath,
+          systemPrompt: '你是 Neon 主执行引擎。按 Carbon 的诊断方案修复并完成常规 SOP 步骤，禁止跳过前置审计执行高危步骤。',
+          userPrompt: `任务: ${run.instruction}\nCarbon 诊断方案:\n${diagRes.finalText}`,
+          writable: true,
+          allowShellCommands: true,
+          extraEnv: secretEnv,
+          enableAutoFailover: run.switches.enableAutoFailover !== false,
+          onBeforeInvoke: budgetHook,
+          onFailover: (fromDesc, toDesc, errMsg) =>
+            failoverHook('executor_lead', fromDesc, toDesc, errMsg),
+          signal,
+          onToolCall: (n, d) =>
+            this.emitTelemetry(run, 'executor_lead', 'tool_call', `${neonSpec.displayName} 排障: ${n}`, d),
+        });
+        phase1Output = `[Escalated & Recovered by Carbon + Neon]\n${diagRes.finalText}\n\n${recoverRes.finalText}`;
+        this.emitTelemetry(
+          run,
+          'executor_lead',
+          'phase',
+          `${neonSpec.displayName} 已完成异常排障与常规步骤恢复`,
+          recoverRes.finalText,
+        );
+      } else {
+        this.emitTelemetry(
+          run,
+          'auto_chore',
+          'phase',
+          `${choreSpec.displayName} 已完成 SOP 常规步骤`,
+          phase1Output,
+        );
+      }
+    }
+
+    // =========================================================================
+    // GATE A: Universal Pre-Side-Effect / Pre-Destructive Audit Gate (Astra)
+    // =========================================================================
+    if (destructiveSteps.length > 0) {
+      if (!forceAllowDestructive) {
+        run = this.mustGetRun(runId);
+        run.status = 'cross_reviewing';
+        run.activeStageSlot = 'auditor_algo_core';
+        run.statusMessage = `🛡️ ${astraSpec.displayName} 正在执行高危/不可逆步骤前置审计（核验前置产物与执行状态）...`;
+        this.broadcastRun(run);
+
+        const expectedArtifactPaths = nonDestructiveSteps.flatMap(
+          (s) => s.artifactCheckPaths || [],
+        );
+        const missingArtifacts: string[] = [];
+        const verifiedArtifacts: string[] = [];
+        for (const rel of expectedArtifactPaths) {
+          const full = path.resolve(run.worktreePath, rel);
+          if (!fs.existsSync(full) || fs.statSync(full).size <= 0) {
+            missingArtifacts.push(rel);
+          } else {
+            verifiedArtifacts.push(`${rel} (${fs.statSync(full).size} bytes)`);
+          }
+        }
+
+        const deterministicReport =
+          expectedArtifactPaths.length === 0
+            ? '未声明固定产物路径，请基于前置步骤退出状态与执行日志核验。'
+            : missingArtifacts.length > 0
+              ? `MISSING_ARTIFACT: 以下前置产物文件缺失或为空: ${missingArtifacts.join(', ')}`
+              : `ALL_ARTIFACTS_OK: ${verifiedArtifacts.join(', ')}`;
+
+        const preAuditRes = await this.invokeRunAgent(runId, {
+          db: this.db,
+          agyBridgeScriptPath: this.agyBridgeScriptPath,
+          slotId: 'auditor_algo_core',
+          binding: run.roleBindings.auditor_algo_core,
+          purposeTag: 'sop_pre_destructive_audit',
+          cwd: run.worktreePath,
+          systemPrompt:
+            '你是 Astra 高危/不可逆步骤前置审计官（只读净室）。在允许执行任何不可逆或外部副作用操作前，必须确认前置步骤退出正常且必需产物完整。仅返回 JSON: { "approved": boolean, "summary": string, "missingArtifacts": string[] }',
+          userPrompt: `任务指令:\n${run.instruction}\n\n待放行的高危/不可逆步骤:\n${destructiveSteps
+            .map((s) => `- ${s.title}: ${s.action}`)
+            .join('\n')}\n\n确定性前置产物校验:\n${deterministicReport}\n\nPhase 1 执行日志:\n${phase1Output}`,
+          writable: false,
+          allowShellCommands: false,
+          ephemeralCleanRoom: true,
+          enableAutoFailover: run.switches.enableAutoFailover !== false,
+          onBeforeInvoke: budgetHook,
+          onFailover: (fromDesc, toDesc, errMsg) =>
+            failoverHook('auditor_algo_core', fromDesc, toDesc, errMsg),
+          signal,
+        });
+
+        const parsedPre = extractJsonObject<{
+          approved?: boolean;
+          summary?: string;
+          missingArtifacts?: string[];
+        }>(preAuditRes.finalText, {
+          approved: missingArtifacts.length === 0,
+          summary: preAuditRes.finalText.slice(0, 400),
+        });
+
+        const prePassed = Boolean(parsedPre.approved) && missingArtifacts.length === 0;
+
+        if (!prePassed) {
+          run = this.mustGetRun(runId);
+          run.status = 'waiting_human_arbitration';
+          run.activeStageSlot = 'auditor_algo_core';
+          run.statusMessage =
+            '⚠️ 高危/不可逆步骤前置审计拦截：前置产物或校验未达标，已阻断后续不可逆操作！';
+          this.emitTelemetry(
+            run,
+            'auditor_algo_core',
+            'warning',
+            '⚠️ 高危/不可逆步骤前置审计拦截：已阻断后续不可逆操作！',
+            `${parsedPre.summary || '检测到前置产物缺失或校验异常'}\n确定性检查: ${deterministicReport}`,
+          );
+          this.broadcastRun(run);
+          this.emit('attention_needed', {
+            runId: run.id,
+            title: '⚠️ 高危/不可逆步骤前置审计已阻断后续操作',
+            body: run.statusMessage,
+          });
+          return false;
+        }
+
+        this.emitTelemetry(
+          run,
+          'auditor_algo_core',
+          'audit',
+          '🛡️ Astra 高危步骤前置审计通过：确认前置产物与执行状态均达标，放行后续操作',
+          `${parsedPre.summary || '前置核验通过'}\n${deterministicReport}`,
+        );
+      }
+
+      run = this.mustGetRun(runId);
+      run.status = 'executing_round';
+      run.activeStageSlot = 'auto_chore';
+      run.statusMessage = `⚡ ${choreSpec.displayName} 正在执行已放行的高危/不可逆收尾步骤...`;
+      this.broadcastRun(run);
+
+      const destructiveRes = await this.invokeRunAgent(runId, {
+        db: this.db,
+        agyBridgeScriptPath: this.agyBridgeScriptPath,
+        slotId: 'auto_chore',
+        binding: choreBinding,
+        purposeTag: 'sop_execute_destructive',
+        cwd: run.worktreePath,
+        systemPrompt:
+          '你是 DeepSeek SOP 执行引擎。Astra 高危步骤前置审计已放行，请安全执行最终不可逆/外部副作用收尾步骤并汇报状态回执。',
+        userPrompt: `任务: ${run.instruction}\n执行以下已放行的高危/不可逆步骤:\n${destructiveSteps
+          .map((s) => `- ${s.title}: ${s.action}`)
+          .join('\n')}`,
+        writable: true,
+        allowShellCommands: true,
+        extraEnv: secretEnv,
+        enableAutoFailover: run.switches.enableAutoFailover !== false,
+        onBeforeInvoke: budgetHook,
+        onFailover: (fromDesc, toDesc, errMsg) =>
+          failoverHook('auto_chore', fromDesc, toDesc, errMsg),
+        signal,
+        onToolCall: (n, d) =>
+          this.emitTelemetry(run, 'auto_chore', 'tool_call', `${choreSpec.displayName} 收尾执行: ${n}`, d),
+      });
+
+      phase1Output = `${phase1Output}\n\n[Destructive Step Output]\n${destructiveRes.finalText}`;
+      this.emitTelemetry(
+        run,
+        'auto_chore',
+        'phase',
+        `${choreSpec.displayName} 已完成高危/不可逆收尾步骤`,
+        destructiveRes.finalText,
+      );
+    }
+
+    // =========================================================================
+    // GATE B: Post-SOP Dual Audit (Carbon × Astra)
+    // =========================================================================
+    run = this.mustGetRun(runId);
+    run.status = 'final_auditing';
+    run.activeStageSlot = 'auditor_algo_core';
+    run.statusMessage = `${carbonSpec.displayName} × ${astraSpec.displayName} 正在执行 SOP 执行后双盲合规与收尾终审...`;
+    this.broadcastRun(run);
+
+    const { diffPatch: fullDiff, changedFiles } = await this.gitMgr.captureDiffAgainst(
+      run.worktreePath,
+      run.baselineSha,
+    );
+    run.finalDiffPatch = fullDiff;
+    run.finalChangedFiles = changedFiles;
+
+    signal.throwIfAborted();
+    const [carbonPost, astraPost] = await Promise.allSettled([
+      this.invokeRunAgent(runId, {
+        db: this.db,
+        agyBridgeScriptPath: this.agyBridgeScriptPath,
+        slotId: 'reviewer_arch',
+        binding: run.roleBindings.reviewer_arch,
+        purposeTag: 'sop_post_audit_carbon',
+        cwd: run.worktreePath,
+        systemPrompt: '你是 Carbon SOP 合规审计官。核验交付完整性与历史防坑护栏是否全部遵守。返回 JSON。',
+        userPrompt: `SOP: ${sop.name} (v${sop.version})\n防坑护栏: ${sop.pitfallsAndGuards.join('；') || '无'}\n执行日志:\n${phase1Output}`,
+        writable: false,
+        allowShellCommands: false,
+        ephemeralCleanRoom: true,
+        enableAutoFailover: run.switches.enableAutoFailover !== false,
+        onBeforeInvoke: budgetHook,
+        onFailover: (fromDesc, toDesc, errMsg) =>
+          failoverHook('reviewer_arch', fromDesc, toDesc, errMsg),
+        signal,
+      }),
+      this.invokeRunAgent(runId, {
+        db: this.db,
+        agyBridgeScriptPath: this.agyBridgeScriptPath,
+        slotId: 'auditor_algo_core',
+        binding: run.roleBindings.auditor_algo_core,
+        purposeTag: 'sop_post_audit_astra',
+        cwd: run.worktreePath,
+        systemPrompt:
+          '你是 Astra 终局收尾与安全审计官。确认全部步骤退出码 0、交付物完整且外部状态/资源收尾干净。返回 JSON FinalAuditReport。',
+        userPrompt: `SOP: ${sop.name} (v${sop.version})\n指令: ${run.instruction}\n执行日志:\n${phase1Output}`,
+        writable: false,
+        allowShellCommands: false,
+        ephemeralCleanRoom: true,
+        enableAutoFailover: run.switches.enableAutoFailover !== false,
+        onBeforeInvoke: budgetHook,
+        onFailover: (fromDesc, toDesc, errMsg) =>
+          failoverHook('auditor_algo_core', fromDesc, toDesc, errMsg),
+        signal,
+      }),
+    ]);
+    signal.throwIfAborted();
+    if (carbonPost.status === 'rejected') throw carbonPost.reason;
+    if (astraPost.status === 'rejected') throw astraPost.reason;
+    const carbonPostRes = carbonPost.value;
+    const astraPostRes = astraPost.value;
+
+    const parsedCarbonPost = extractJsonObject<{ approved?: boolean; executiveSummary?: string }>(
+      carbonPostRes.finalText,
+      { approved: true },
+    );
+    const parsedAstraPost = extractJsonObject<Partial<FinalAuditReport>>(astraPostRes.finalText, {
+      passed: true,
+      executiveSummary: astraPostRes.finalText.slice(0, 600),
+    });
+
+    run = this.mustGetRun(runId);
+    run.finalDiffPatch = fullDiff;
+    run.finalChangedFiles = changedFiles;
+    run.finalAudit = {
+      timestamp: new Date().toISOString(),
+      auditorModel: `${carbonSpec.displayName} × ${astraSpec.displayName}`,
+      passed: Boolean(parsedAstraPost.passed ?? true) && Boolean(parsedCarbonPost.approved ?? true),
+      executiveSummary:
+        parsedAstraPost.executiveSummary ||
+        parsedCarbonPost.executiveSummary ||
+        'SOP 全阶段执行与终局双审通过，交付产物完整且收尾状态干净。',
+      algorithmicComplexityVerdict:
+        parsedAstraPost.algorithmicComplexityVerdict || 'SOP 自动化执行零偏离',
+      securityAndConcurrencyVerdict:
+        parsedAstraPost.securityAndConcurrencyVerdict ||
+        '凭据全程内存脱敏，高危步骤经前置审计放行并完成收尾确认',
+      residualRisks: Array.isArray(parsedAstraPost.residualRisks)
+        ? parsedAstraPost.residualRisks
+        : [],
+    };
+
+    if (run.finalAudit.passed) {
+      const latestSop = this.db.getSopPlaybook(sop.id) || sop;
+      this.db.upsertSopPlaybook({
+        ...latestSop,
+        stats: {
+          successCount: (latestSop.stats?.successCount ?? 0) + 1,
+          failCount: latestSop.stats?.failCount ?? 0,
+          savedFlagshipCalls:
+            (latestSop.stats?.savedFlagshipCalls ?? 0) + (hadEscalation ? 1 : 3),
+        },
+      });
+    }
+
+    this.emitTelemetry(
+      run,
+      'auditor_algo_core',
+      'audit',
+      `🛡️ ${run.finalAudit.auditorModel} SOP 执行后双盲合规终审通过`,
+      run.finalAudit.executiveSummary,
+    );
+    signal.throwIfAborted();
+    if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) return true;
+
+    const isOpsWorkspace =
+      path.resolve(run.repoPath) === path.resolve(this.gitMgr.getOpsWorkspacePath());
+    const hasNonOpsRepoChanges = changedFiles.some((f) => !f.startsWith('ops-artifacts/'));
+
+    if (isOpsWorkspace || !hasNonOpsRepoChanges || run.switches.autoMergeOnPass) {
+      const sha = await this.gitMgr.commitAll(
+        run.worktreePath,
+        `chore(sop): completed ${sop.name} v${sop.version}`,
+      );
+      signal.throwIfAborted();
+      if (this.getRunQueue(runId).length && await this.dequeueNextQueuedMessageIntoRound(runId, signal)) return true;
+      if (!isOpsWorkspace && hasNonOpsRepoChanges) {
+        await this.mergeRunToMainRepo(run.id);
+        signal.throwIfAborted();
+      } else {
+        run.mergedCommitSha = sha;
+        run.status = 'completed_merged';
+        run.activeStageSlot = undefined;
+        run.statusMessage = `⚡ SOP「${sop.name} (v${sop.version})」已闭环完成并通过终局审计！`;
+        this.broadcastRun(run);
+      }
+      this.emit('attention_needed', {
+        runId: run.id,
+        title: 'DeepSeek SOP 自动化任务已完成！',
+        body: run.finalAudit.executiveSummary,
+      });
+    } else {
+      run.status = 'ready_to_merge';
+      run.activeStageSlot = undefined;
+      run.statusMessage = `⚡ SOP「${sop.name}」执行与终审通过，可合并变更回 ${run.sourceBranch}`;
+      this.broadcastRun(run);
+    }
+    return this.getRunQueue(runId).length > 0 && await this.dequeueNextQueuedMessageIntoRound(runId, signal);
+  }
+
+  /**
+   * Scans persisted runs on startup and safely parks any active run left mid-flight
+   * by an unexpected client crash or OS reboot.
+   */
+  recoverInterruptedRunsOnStartup(): { recoveredCount: number; runIds: string[] } {
+    const stuckStatuses = new Set<RunStatus>([
+      'queued',
+      'planning',
+      'executing_round',
+      'cross_reviewing',
+      'final_auditing',
+    ]);
+    const runs = this.db.listRuns(200);
+    const recoveredIds: string[] = [];
+
+    for (const run of runs) {
+      if (!stuckStatuses.has(run.status)) continue;
+      if (this.activeAborts.has(run.id)) continue;
+
+      run.status = 'paused';
+      run.activeStageSlot = undefined;
+      run.statusMessage =
+        '上次客户端异常退出导致中断，已自动保护现场；点击继续或从检查点即可续跑';
+      this.broadcastRun(run);
+      this.emitTelemetry(
+        run,
+        undefined,
+        'warning',
+        '客户端重启自动保护中断现场',
+        run.statusMessage,
+      );
+      recoveredIds.push(run.id);
+    }
+
+    return { recoveredCount: recoveredIds.length, runIds: recoveredIds };
+  }
+
+  /**
+   * Removes isolated worktree folders belonging to terminal (completed_merged / reverted / cancelled)
+   * or deleted runs and runs `git worktree prune`.
+   */
+  async cleanupFinishedWorktrees(): Promise<{ removedCount: number; freedBytes: number }> {
+    const baseDir = this.gitMgr.getWorktreesBaseDir();
+    if (!fs.existsSync(baseDir)) {
+      return { removedCount: 0, freedBytes: 0 };
+    }
+
+    const runs = this.db.listRuns(500);
+    const runMap = new Map<string, TaskRun>();
+    const repoPaths = new Set<string>();
+    for (const r of runs) {
+      runMap.set(r.id, r);
+      if (r.repoPath) repoPaths.add(r.repoPath);
+    }
+    const opsPath = this.gitMgr.getOpsWorkspacePath();
+    if (fs.existsSync(path.join(opsPath, '.git'))) {
+      repoPaths.add(opsPath);
+    }
+
+    const terminalStatuses = new Set<RunStatus>(['completed_merged', 'reverted', 'cancelled']);
+    const removableDirs: Array<{ dirName: string; repoPath?: string }> = [];
+
+    for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dirName = entry.name;
+      if (dirName === 'ops-workspace' || dirName === 'pr-bundles') continue;
+
+      const existingRun = runMap.get(dirName);
+      if (!existingRun || terminalStatuses.has(existingRun.status)) {
+        if (!existingRun && this.activeAborts.has(dirName)) continue;
+        removableDirs.push({
+          dirName,
+          repoPath: existingRun?.repoPath,
+        });
+      }
+    }
+
+    return this.gitMgr.cleanupWorktreeFolders(removableDirs, Array.from(repoPaths));
+  }
+
+  /**
+   * Generates a comprehensive PR Markdown audit report & unified .patch bundle on disk,
+   * and pushes + opens a GitHub PR via `gh pr create` when `origin` remote and `gh` CLI exist.
+   */
+  async exportOrCreatePullRequest(runId: string): Promise<PrBundleResult> {
+    const run = this.mustGetRun(runId);
+
+    let patchText = run.finalDiffPatch || '';
+    if (!patchText) {
+      if (fs.existsSync(run.worktreePath)) {
+        try {
+          const captured = await this.gitMgr.captureDiffAgainst(run.worktreePath, run.baselineSha);
+          patchText = captured.diffPatch;
+        } catch {
+          // fallback below
+        }
+      }
+      if (!patchText && fs.existsSync(run.repoPath)) {
+        try {
+          patchText = await runGit(
+            ['diff', '--unified=4', `${run.baselineSha}..${run.integrationBranch}`],
+            run.repoPath,
+          );
+        } catch {
+          patchText = '';
+        }
+      }
+    }
+
+    const shortInstruction = run.instruction.replace(/\s+/g, ' ').trim().slice(0, 72);
+    const prTitle = `[AI-Hub] ${shortInstruction || run.id.slice(0, 8)}`;
+
+    const crossReviewRows: string[] = [];
+    const verdict = (report?: NonNullable<TaskRun['rounds'][number]['crossReviews'][number]['claudeReport']>) => {
+      if (!report || report.skipped || report.summary.includes('已按配置跳过')) return 'N/A';
+      return `${report.modelDisplayName.replace(/\|/g, '/')}: ${report.approved ? 'PASS' : 'REWORK'} (${report.findings.length} findings)`;
+    };
+    for (const round of run.rounds || []) {
+      const title = `Round ${round.roundIndex} (${round.title.replace(/\|/g, '/')})`;
+      if (!round.crossReviews?.length) {
+        crossReviewRows.push(`| ${title} | - | 0 | N/A | N/A | N/A | 0 | ${round.status} |`);
+        continue;
+      }
+      for (const cr of round.crossReviews) {
+        const gate = cr.gatePassed ? 'PASSED' : 'BLOCKED';
+        crossReviewRows.push(
+          `| ${title} | #${cr.attempt} | ${cr.changedFiles.length} | ${verdict(cr.carbonReport)} | ${verdict(cr.astraReport)} | ${verdict(cr.claudeReport)} | ${cr.blockingCount} | ${gate} |`,
+        );
+      }
+    }
+
+    const prLines: string[] = [
+      `# ${prTitle}`,
+      '',
+      '## 1. Task Overview',
+      `- **Run ID**: \`${run.id}\``,
+      `- **Topology**: \`${run.topology}\``,
+      `- **Source Branch**: \`${run.sourceBranch}\``,
+      `- **Integration Branch**: \`${run.integrationBranch}\``,
+      `- **Status**: \`${run.status}\``,
+      `- **Instruction**: ${run.instruction}`,
+      '',
+      '## 2. Carbon Architecture Summary',
+      run.plan
+        ? [
+            `**Summary**: ${run.plan.summary}`,
+            '',
+            run.plan.architectureMarkdown,
+            '',
+            '### Interface Contract',
+            run.plan.interfaceContract,
+            '',
+            '### Global Risks & Invariants',
+            ...run.plan.globalRisksAndInvariants.map((r) => `- ${r}`),
+          ].join('\n')
+        : '_No multi-round architecture plan recorded (e.g. direct SOP execution)._',
+      '',
+      '## 3. Per-Round Cross-Review Table',
+      '| Round | Attempt | Changed Files | Carbon Architecture Review | Astra Core & Algo Audit | Claude Engineering & Security | Blockers | Gate |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      ...(crossReviewRows.length > 0
+        ? crossReviewRows
+        : ['| - | - | 0 | N/A | N/A | N/A | 0 | N/A |']),
+      '',
+      '## 4. Astra Final Holistic Audit',
+      run.finalAudit
+        ? [
+            `- **Auditor**: ${run.finalAudit.auditorModel}`,
+            `- **Verdict**: ${run.finalAudit.passed ? 'PASSED' : 'FAILED'}`,
+            `- **Executive Summary**: ${run.finalAudit.executiveSummary}`,
+            `- **Algorithmic Complexity Verdict**: ${run.finalAudit.algorithmicComplexityVerdict}`,
+            `- **Security & Concurrency Verdict**: ${run.finalAudit.securityAndConcurrencyVerdict}`,
+            `- **Residual Risks**: ${
+              run.finalAudit.residualRisks.length > 0
+                ? run.finalAudit.residualRisks.join('; ')
+                : 'None'
+            }`,
+          ].join('\n')
+        : '_Final audit has not completed yet._',
+      '',
+    ];
+
+    const prMarkdown = prLines.join('\n');
+    const bundleDir = path.join(this.gitMgr.getWorktreesBaseDir(), 'pr-bundles', run.id);
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const reportFilePath = path.join(bundleDir, 'pr-audit-report.md');
+    const patchFilePath = path.join(bundleDir, 'changes.patch');
+    fs.writeFileSync(reportFilePath, prMarkdown, 'utf-8');
+    fs.writeFileSync(patchFilePath, patchText, 'utf-8');
+
+    let pushed = false;
+    let prUrl: string | undefined;
+
+    if (fs.existsSync(run.repoPath)) {
+      let hasOrigin = false;
+      try {
+        const originUrl = await runGit(['remote', 'get-url', 'origin'], run.repoPath);
+        hasOrigin = Boolean(originUrl.trim());
+      } catch {
+        hasOrigin = false;
+      }
+
+      if (hasOrigin) {
+        let hasGh = false;
+        try {
+          await execFileAsync('gh', ['--version'], {
+            shell: process.platform === 'win32',
+            windowsHide: true,
+            timeout: 4_000,
+          });
+          hasGh = true;
+        } catch {
+          hasGh = false;
+        }
+
+        if (hasGh) {
+          try {
+            await runGit(['push', '-u', 'origin', run.integrationBranch], run.repoPath);
+            pushed = true;
+            const { stdout } = await execFileAsync(
+              'gh',
+              [
+                'pr',
+                'create',
+                '--title',
+                prTitle,
+                '--body-file',
+                reportFilePath,
+                '--base',
+                run.sourceBranch,
+                '--head',
+                run.integrationBranch,
+              ],
+              {
+                cwd: run.repoPath,
+                shell: process.platform === 'win32',
+                windowsHide: true,
+                timeout: 30_000,
+              },
+            );
+            const urlMatch = stdout.match(/https?:\/\/\S+/);
+            prUrl = urlMatch ? urlMatch[0] : stdout.trim() || undefined;
+          } catch {
+            // Gracefully fall back to local bundle when push/gh auth isn't available
+          }
+        }
+      }
+    }
+
+    return {
+      pushed,
+      prUrl,
+      prTitle,
+      prMarkdown,
+      reportFilePath,
+      patchFilePath,
+    };
+  }
+
+  private mustGetRun(runId: string): TaskRun {
+    const run = this.db.getRun(runId);
+    if (!run) {
+      throw new Error(`Run not found: ${runId}`);
+    }
+    return run;
+  }
+}
+
+/**
+ * Sisyphus Anti-Half-Baked Completion Guard:
+ * Scans changed source files for leftover stub markers so half-baked implementations
+ * are caught immediately before Stage 3 cross-review.
+ */
+export function scanStubsInChangedFiles(worktreePath: string, changedFiles: string[]): string[] {
+  const hits: string[] = [];
+  for (const rel of changedFiles) {
+    const fullPath = path.join(worktreePath, rel);
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) continue;
+    if (fs.statSync(fullPath).size > 512_000) continue;
+    const text = fs.readFileSync(fullPath, 'utf-8');
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      for (const pat of STUB_PLACEHOLDER_PATTERNS) {
+        if (pat.regex.test(line)) {
+          hits.push(`${rel}:${i + 1} [${pat.label}] ${line.trim().slice(0, 100)}`);
+          if (hits.length >= 20) return hits;
+          break;
+        }
+      }
+    }
+  }
+  return hits;
+}

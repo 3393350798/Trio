@@ -1,0 +1,9 @@
+conversation-notes.md
+.env
+.env.*
+*.sqlite*
+*.pem
+*.key
+*.pfx
+*.log
+__pycache__/

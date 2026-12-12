@@ -1,0 +1,149 @@
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import readline from 'node:readline';
+import { UsageTracker } from './usage.ts';
+import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
+
+export async function runAntigravityBridgeDriver(
+  ctx: DriverInvokeContext,
+  bridgeScriptPath: string,
+  useCustomCli = false,
+): Promise<DriverInvokeResult> {
+  if (useCustomCli && ctx.credentials.customCliTemplate.trim()) {
+    return runCustomTemplateCli(ctx);
+  }
+
+  const pythonBin = ctx.credentials.pythonPath || 'python';
+  const payload = JSON.stringify({
+    model: ctx.modelId,
+    thinking_level: ctx.thinkingLevel,
+    cwd: ctx.cwd,
+    system_instructions: ctx.systemPrompt,
+    prompt: ctx.userPrompt,
+    writable: ctx.writable,
+  });
+
+  const usage = new UsageTracker();
+  return new Promise<DriverInvokeResult>((resolve, reject) => {
+    const child = spawn(pythonBin, [path.resolve(bridgeScriptPath)], {
+      cwd: ctx.cwd,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...(ctx.extraEnv || {}),
+        PYTHONIOENCODING: 'utf-8',
+      },
+    });
+
+    let finalText = '';
+    let stderrBuf = '';
+    let bridgeError = '';
+
+    const onAbort = () => {
+      child.kill();
+      reject(new Error('Task cancelled or paused by user.'));
+    };
+    if (ctx.signal) {
+      if (ctx.signal.aborted) {
+        onAbort();
+        return;
+      }
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const evt = JSON.parse(trimmed) as Record<string, unknown>;
+        if (evt.type === 'thought' && typeof evt.text === 'string') {
+          usage.text(evt.text, true);
+          ctx.onThought?.(evt.text);
+        } else if (evt.type === 'tool_call') {
+          ctx.onToolCall?.(String(evt.name || 'tool'), JSON.stringify(evt.args || {}));
+        } else if (evt.type === 'delta' && typeof evt.text === 'string') {
+          usage.text(evt.text);
+          finalText += evt.text;
+          ctx.onDelta?.(evt.text);
+        } else if (evt.type === 'done' && typeof evt.final_text === 'string') {
+          finalText = evt.final_text;
+        } else if (evt.type === 'error' && typeof evt.message === 'string') {
+          bridgeError = evt.message;
+        }
+      } catch {
+        finalText += `${trimmed}\n`;
+      }
+    });
+
+    child.stderr.on('data', (d) => {
+      stderrBuf += d.toString();
+    });
+
+    child.stdin.write(payload, 'utf-8');
+    child.stdin.end();
+
+    child.on('error', (err) => {
+      ctx.signal?.removeEventListener('abort', onAbort);
+      reject(new Error(`启动 Python Antigravity SDK 桥接器失败: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      ctx.signal?.removeEventListener('abort', onAbort);
+      if (bridgeError || (code !== 0 && !finalText.trim())) {
+        reject(new Error(bridgeError || `Antigravity Bridge 退出码 ${code}: ${stderrBuf.slice(-1500)}`));
+        return;
+      }
+      usage.estimate(ctx.systemPrompt + '\n' + ctx.userPrompt, finalText);
+      resolve({ finalText: finalText.trim(), usage: usage.finish() });
+    });
+  });
+}
+
+async function runCustomTemplateCli(ctx: DriverInvokeContext): Promise<DriverInvokeResult> {
+  const cmdLine = ctx.credentials.customCliTemplate
+    .replaceAll('{model}', ctx.modelId)
+    .replaceAll('{thinking}', ctx.thinkingLevel || '')
+    .replaceAll('{cwd}', ctx.cwd);
+
+  const combined = `${ctx.systemPrompt}\n\n---\n\n${ctx.userPrompt}`;
+
+  const usage = new UsageTracker();
+  return new Promise<DriverInvokeResult>((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmdLine], {
+      cwd: ctx.cwd,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...(ctx.extraEnv || {}),
+        ...(ctx.thinkingLevel
+          ? {
+              DEEPSEEK_THINKING_LEVEL: ctx.thinkingLevel,
+              AI_HUB_THINKING_LEVEL: ctx.thinkingLevel,
+            }
+          : {}),
+      },
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => {
+      const t = d.toString();
+      usage.text(t);
+      out += t;
+      ctx.onDelta?.(t);
+    });
+    child.stderr.on('data', (d) => {
+      err += d.toString();
+    });
+    child.stdin.write(combined, 'utf-8');
+    child.stdin.end();
+    child.on('close', (code) => {
+      if (code !== 0 && !out.trim()) {
+        reject(new Error(`Custom CLI failed (exit ${code}): ${err}`));
+        return;
+      }
+      usage.estimate(combined, out);
+      resolve({ finalText: out.trim(), usage: usage.finish() });
+    });
+  });
+}

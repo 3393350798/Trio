@@ -1,0 +1,754 @@
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { promisify } from 'node:util';
+import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
+import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
+import { mcpManager } from './core/mcpManager.ts';
+import type { ControlPlaneOrchestrator } from './core/orchestrator.ts';
+import type { QqInboundRemoteController } from './core/qqInboundPoller.ts';
+import { sendToPhoneOrChannel } from './core/qqBridge.ts';
+import { listRepoFiles } from './core/repoMemory.ts';
+import { listLocalModels } from './core/localModels.ts';
+import type {
+  AutomationSwitches,
+  DesktopToastPayload,
+  ImageAttachment,
+  NotificationSettings,
+  RoleBinding,
+  RoleSlotId,
+  SandboxOpenMode,
+  SessionStageConfig,
+  SopPlaybook,
+  TaskRun,
+  TelemetryEvent,
+  WorkflowTopology,
+} from './core/types.ts';
+import type { DesktopToastManager } from './desktopToast.ts';
+import {
+  exportShareableNode, importShareableNode, exportShareableWorkflow, importShareableWorkflow, MAX_WORKFLOW_SHARE_SIZE,
+  type WorkflowGraph, type WorkflowNode, type WorkflowShareMeta,
+} from './core/workflowGraph.ts';
+
+const execFileAsync = promisify(execFile);
+
+function spawnDetached(bin: string, args: string[], cwd: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { cwd, windowsHide: true, detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function openSandbox(targetPath: string, mode: SandboxOpenMode): Promise<{ ok: true }> {
+  if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath)
+    || !fs.statSync(targetPath, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error('沙箱目录不存在。');
+  }
+  const cwd = fs.realpathSync(targetPath);
+  switch (mode) {
+    case 'explorer': {
+      const error = await shell.openPath(cwd);
+      if (error) throw new Error(error);
+      break;
+    }
+    case 'terminal':
+      if (process.platform !== 'win32') throw new Error('此入口需要 Windows PowerShell。');
+      // The path is supplied as cwd, never interpolated into a shell command.
+      await execFileAsync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        'Start-Process -FilePath powershell.exe -ArgumentList "-NoExit" -WorkingDirectory (Get-Location).Path',
+      ], { cwd, windowsHide: true, timeout: 8000 });
+      break;
+    case 'vscode': {
+      if (process.platform !== 'win32') {
+        await spawnDetached('code', [cwd], cwd);
+        break;
+      }
+      const located = await execFileAsync('where.exe', ['code'], { windowsHide: true })
+        .then(({ stdout }) => stdout.split(/\r?\n/).filter(Boolean))
+        .catch(() => []);
+      const candidates = [
+        ...located.map((file) => path.resolve(path.dirname(file), '..', 'Code.exe')),
+        ...[process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'),
+          process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter((value): value is string => Boolean(value))
+          .map((base) => path.join(base, 'Microsoft VS Code', 'Code.exe')),
+      ];
+      const executable = candidates.find((file) => fs.existsSync(file));
+      if (executable) {
+        await spawnDetached(executable, [cwd], cwd);
+      } else if (located.length) {
+        await spawnDetached('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command', '& code (Get-Location).Path',
+        ], cwd);
+      } else {
+        throw new Error('未找到 VS Code，请安装或将 code 命令加入 PATH。');
+      }
+      break;
+    }
+    default:
+      throw new Error('未知的沙箱打开方式。');
+  }
+  return { ok: true };
+}
+
+export interface CliToolStatus {
+  name: 'git' | 'codex' | 'claude' | 'dsh' | 'python';
+  command: string;
+  available: boolean;
+  version: string;
+  resolvedPath: string;
+  hint?: string;
+}
+
+async function probeSingleCli(
+  name: CliToolStatus['name'],
+  command: string,
+  versionArgs: string[],
+  missingHint?: string,
+): Promise<CliToolStatus> {
+  const bin = command.trim() || name;
+  let resolvedPath = '';
+
+  try {
+    const locateCmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const { stdout } = await execFileAsync(locateCmd, [bin], {
+      windowsHide: true,
+      timeout: 3000,
+    });
+    resolvedPath =
+      stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+  } catch {
+    resolvedPath = '';
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, versionArgs, {
+      shell: process.platform === 'win32',
+      windowsHide: true,
+      timeout: 4000,
+    });
+    const combined = (stdout || stderr || '').trim();
+    const firstLine = combined.split(/\r?\n/)[0]?.trim() || 'available';
+    return {
+      name,
+      command: bin,
+      available: true,
+      version: firstLine.slice(0, 80),
+      resolvedPath: resolvedPath || bin,
+    };
+  } catch {
+    // If `where` found it even when `--version` isn't supported (e.g. custom wrapper like dsh)
+    if (resolvedPath) {
+      return {
+        name,
+        command: bin,
+        available: true,
+        version: '已检测到可执行文件',
+        resolvedPath,
+      };
+    }
+    return {
+      name,
+      command: bin,
+      available: false,
+      version: '未检测到',
+      resolvedPath: '',
+      hint: missingHint,
+    };
+  }
+}
+
+export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
+  const creds = db.getConfig().credentials;
+  return Promise.all([
+    probeSingleCli('git', 'git', ['--version'], '请安装 Git for Windows 并加入 PATH'),
+    probeSingleCli(
+      'codex',
+      creds.codexCliPath || 'codex',
+      ['--version'],
+      '未检测到 codex CLI，可在设置中配置路径或切换为 API 通道',
+    ),
+    probeSingleCli(
+      'claude',
+      creds.claudeCliPath || 'claude',
+      ['--version'],
+      '未检测到 Claude Code CLI，Claude 模型将使用 Antigravity SDK',
+    ),
+    probeSingleCli(
+      'dsh',
+      creds.dshCliPath || 'dsh',
+      ['--version'],
+      '安装 dsh 并加入 PATH 即可即插即用，或将 DeepSeek 节点切为 API 通道',
+    ),
+    probeSingleCli(
+      'python',
+      creds.pythonPath || 'python',
+      ['--version'],
+      '用于本地 Antigravity Python SDK 桥接通道',
+    ),
+  ]);
+}
+
+export function registerIpcHandlers(params: {
+  db: HubDatabase;
+  orchestrator: ControlPlaneOrchestrator;
+  getWindow: () => BrowserWindow | null;
+  isSmokeTest?: boolean;
+  remoteController: QqInboundRemoteController;
+  desktopToastManager: DesktopToastManager;
+  onConfigChanged: (config: AppPersistedConfig) => string | undefined;
+}): () => void {
+  const { db, orchestrator, getWindow, isSmokeTest, desktopToastManager } = params;
+
+  const sendToRenderer = (channel: string, payload: unknown) => {
+    const win = getWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  };
+
+  // Deduplicate automatic external notifications per (runId -> last notified status)
+  const lastNotifiedRunStatus = new Map<string, string>();
+  const lastDesktopToastKey = new Map<string, string>();
+  const activeToastStatuses = new Set(['queued', 'planning', 'executing_round', 'cross_reviewing', 'final_auditing']);
+  const terminalToastStatuses = new Set(['ready_to_merge', 'completed_merged', 'failed']);
+
+  const dispatchDesktopToast = (payload: DesktopToastPayload, opts?: {
+    dedupRunId?: string; dedupKey?: string; force?: boolean;
+  }) => {
+    if (isSmokeTest) return;
+    if (!opts?.force && db.getConfig().notificationSettings?.enableDesktopToast === false) return;
+    if (opts?.dedupRunId && opts.dedupKey) {
+      if (lastDesktopToastKey.get(opts.dedupRunId) === opts.dedupKey) return;
+      lastDesktopToastKey.set(opts.dedupRunId, opts.dedupKey);
+    }
+
+    desktopToastManager.show(payload);
+  };
+
+  const onRunUpdated = (run: TaskRun) => {
+    sendToRenderer('hub:run-updated', run);
+
+    if (isSmokeTest) return;
+    if (activeToastStatuses.has(run.status)) lastDesktopToastKey.delete(run.id);
+    if (terminalToastStatuses.has(run.status)) {
+      const ready = run.status === 'ready_to_merge';
+      const failed = run.status === 'failed';
+      dispatchDesktopToast({
+        id: randomUUID(),
+        runId: run.id,
+        kind: failed ? 'error' : 'success',
+        title: failed ? '任务执行异常中断' : ready ? '交付已就绪 · 待合并' : '任务已完成并合入主分支',
+        body: ready
+          ? run.instruction.slice(0, 90)
+          : ((failed ? run.errorMessage : undefined) || run.statusMessage || run.instruction).slice(0, 120),
+        actionLabel: '点击查看会话',
+        inspectorTab: ready ? 'diff' : 'audit',
+        timestamp: new Date().toISOString(),
+      }, { dedupRunId: run.id, dedupKey: run.status });
+    }
+    const ns = db.getConfig().notificationSettings;
+    if (!ns?.enabled) return;
+
+    const isComplete = run.status === 'ready_to_merge' || run.status === 'completed_merged';
+    const isFailed = run.status === 'failed';
+    if (!isComplete && !isFailed) {
+      // Clear cached terminal state if run resumed / followed-up into active state
+      if (lastNotifiedRunStatus.has(run.id) && lastNotifiedRunStatus.get(run.id) !== run.status) {
+        lastNotifiedRunStatus.delete(run.id);
+      }
+      return;
+    }
+
+    if ((isComplete && !ns.notifyOnComplete) || (isFailed && !ns.notifyOnFail)) {
+      return;
+    }
+    if (lastNotifiedRunStatus.get(run.id) === run.status) {
+      return;
+    }
+    lastNotifiedRunStatus.set(run.id, run.status);
+
+    const statusLabel =
+      run.status === 'completed_merged'
+        ? '任务已完成并合并'
+        : run.status === 'ready_to_merge'
+          ? '交付就绪，待合并确认'
+          : '任务执行异常中断';
+    const summaryText = [
+      `【Trio · ${statusLabel}】`,
+      `任务：${run.instruction.slice(0, 120)}`,
+      `状态：${run.statusMessage}`,
+      run.errorMessage ? `错误：${run.errorMessage.slice(0, 240)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    void sendToPhoneOrChannel({
+      settings: ns,
+      title: `Trio · ${statusLabel}`,
+      message: summaryText,
+    }).catch(() => {});
+  };
+
+  const onTelemetry = (evt: TelemetryEvent) => {
+    sendToRenderer('hub:telemetry', evt);
+  };
+
+  const onAttentionNeeded = (payload: { runId: string; title: string; body: string }) => {
+    sendToRenderer('hub:attention-needed', payload);
+    if (!isSmokeTest) {
+      const run = db.getRun(payload.runId);
+      if (!run || !terminalToastStatuses.has(run.status)) {
+        dispatchDesktopToast({
+          ...payload,
+          id: randomUUID(),
+          kind: 'attention',
+          inspectorTab: payload.title.includes('方案') ? 'plan' : 'audit',
+          timestamp: new Date().toISOString(),
+        }, { dedupRunId: payload.runId, dedupKey: `attention:${run?.status}:${payload.title}` });
+      }
+      const ns = db.getConfig().notificationSettings;
+      if (ns?.enabled && ns.notifyOnAttention) {
+        const dedupStatus = run?.status || `attention:${payload.title}`;
+        if (lastNotifiedRunStatus.get(payload.runId) !== dedupStatus) {
+          lastNotifiedRunStatus.set(payload.runId, dedupStatus);
+          void sendToPhoneOrChannel({
+            settings: ns,
+            title: `Trio · ${payload.title}`,
+            message: `【Trio · ${payload.title}】\n${payload.body}`,
+          }).catch(() => {});
+        }
+      }
+    }
+  };
+
+  orchestrator.on('run_updated', onRunUpdated);
+  orchestrator.on('telemetry', onTelemetry);
+  orchestrator.on('attention_needed', onAttentionNeeded);
+
+  ipcMain.handle('hub:choose-repo', async () => {
+    const win = getWindow();
+    const result = win
+      ? await dialog.showOpenDialog(win, {
+          title: '选择目标 Git 项目仓库目录',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+      : await dialog.showOpenDialog({
+          title: '选择目标 Git 项目仓库目录',
+          properties: ['openDirectory', 'createDirectory'],
+        });
+
+    if (result.canceled || !result.filePaths.length) {
+      return null;
+    }
+    const chosen = result.filePaths[0];
+    db.saveConfig({ lastRepoPath: chosen });
+    return chosen;
+  });
+
+  ipcMain.handle('hub:list-local-models', (_event, url: string, key?: string) => listLocalModels(url, key));
+  ipcMain.handle('hub:probe-clis', async () => {
+    return probeAllClis(db);
+  });
+
+  ipcMain.handle('hub:get-bootstrap', async () => {
+    const config = db.getConfig();
+    const cliStatuses = await probeAllClis(db);
+    return {
+      config,
+      builtinModels: BUILTIN_MODELS,
+      allModels: db.getAllModels(),
+      roleSlotMeta: ROLE_SLOT_META,
+      topologyPresets: TOPOLOGY_PRESETS,
+      cliStatuses,
+      runs: db.listRuns(60),
+      sops: db.listSopPlaybooks(),
+    };
+  });
+
+  ipcMain.handle('hub:get-config', () => {
+    return {
+      config: db.getConfig(),
+      allModels: db.getAllModels(),
+    };
+  });
+
+  ipcMain.handle('hub:save-config', (_event, partial: Partial<AppPersistedConfig>) => {
+    const config = db.saveConfig(partial);
+    const warning = params.onConfigChanged(config);
+    return { config, allModels: db.getAllModels(), warning };
+  });
+
+  function shareSecrets() {
+    const config = db.getConfig();
+    return [
+      ...Object.values(config.credentials), config.lastRepoPath, config.notificationSettings.onebotAccessToken,
+      config.notificationSettings.webhookUrl,
+      ...config.customModels.flatMap((model) => [model.customApiKey, model.customBaseUrl]),
+    ].filter((value): value is string => typeof value === 'string' && value.length >= 4)
+      .sort((a, b) => b.length - a.length);
+  }
+
+  function registerShare<T>(kind: 'workflow' | 'node', label: string, extension: string,
+    encode: (value: T, meta?: WorkflowShareMeta, secrets?: string[]) => { json: string; shareCode: string },
+    decode: (raw: string) => unknown) {
+    const workflowFilters = [{ name: label, extensions: [extension, 'json'] }];
+    const workflowFileName = (name: string) => {
+      const stem = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(0, 80).replace(/[. ]+$/, '') || 'workflow';
+      const reserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem);
+      return `${reserved ? 'workflow-' : ''}${stem}.${extension}`;
+    };
+
+    ipcMain.handle(`hub:export-${kind}`, async (_event, graph: T, meta?: WorkflowShareMeta) => {
+      const bundle = encode(graph, meta, shareSecrets());
+      if (!meta?.saveToFile) return bundle;
+      const options = { title: '导出 ' + label, defaultPath: workflowFileName(JSON.parse(bundle.json).name),
+        filters: workflowFilters };
+      const win = getWindow();
+      const result = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+      if (result.canceled || !result.filePath) return { ...bundle, canceled: true };
+      const filePath = /\.json$/i.test(result.filePath) ? result.filePath : `${result.filePath}.${extension}`;
+      await fs.promises.writeFile(filePath, bundle.json, 'utf8');
+      return { ...bundle, filePath };
+    });
+
+    ipcMain.handle(`hub:import-${kind}`, async (_event, request?: { fromFile?: boolean; raw?: string }) => {
+      if (!request?.fromFile) return decode(request?.raw ?? '');
+      const options = { title: '导入 ' + label, properties: ['openFile'] as ['openFile'], filters: workflowFilters };
+      const win = getWindow();
+      const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      if (result.canceled || !result.filePaths[0]) return { canceled: true };
+      const file = await fs.promises.open(result.filePaths[0], 'r');
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > MAX_WORKFLOW_SHARE_SIZE) throw new Error('工作流文件过大或无法读取。');
+        const buffer = Buffer.alloc(stat.size + 1);
+        const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+        if (bytesRead > stat.size) throw new Error('读取期间工作流文件发生变化，请重试。');
+        return decode(buffer.subarray(0, bytesRead).toString('utf8'));
+      } finally { await file.close(); }
+    });
+
+    ipcMain.handle(`hub:push-${kind}-qq`, async (_event, graph: T) => {
+      const { json } = encode(graph, undefined, shareSecrets());
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'trio-workflow-'));
+      const file = path.join(dir, workflowFileName(JSON.parse(json).name));
+      try {
+        await fs.promises.writeFile(file, json, 'utf8');
+        return await sendToPhoneOrChannel({
+          settings: { ...db.getConfig().notificationSettings, channel: 'qq_desktop' },
+          overrideTargetName: '我的手机', filePaths: [file], title: label,
+          mockCapture: isSmokeTest ? () => {} : undefined,
+        });
+      } finally {
+        await fs.promises.unlink(file).catch(() => {});
+        await fs.promises.rmdir(dir).catch(() => {});
+      }
+    });
+
+  }
+  registerShare<WorkflowGraph>('workflow', 'Trio 工作流', 'trio.json', exportShareableWorkflow, importShareableWorkflow);
+  registerShare<WorkflowNode>('node', 'Trio 节点', 'trio-node.json', exportShareableNode, importShareableNode);
+
+  ipcMain.handle('hub:confirm-workflow-shell', (_event, graphId?: string, nodeId?: string) => {
+    const config = db.getConfig();
+    const selected = graphId ?? config.activeWorkflowGraph?.id;
+    if (!selected || !nodeId) throw new Error('请先选择并审阅要信任的终端校验节点。');
+    const update = (graph: WorkflowGraph) => graph.id !== selected ? graph : {
+      ...graph, nodes: graph.nodes.map((node) => (node.config.commands?.length || node.config.postVerifyCommands?.length) && node.id === nodeId
+        ? { ...node, config: { ...node.config, untrustedFromImport: false } } : node),
+    };
+    return db.saveConfig({
+      activeWorkflowGraph: config.activeWorkflowGraph && update(config.activeWorkflowGraph),
+      savedWorkflowGraphs: config.savedWorkflowGraphs?.map(update),
+    });
+  });
+
+  ipcMain.handle('hub:list-runs', (_event, limit?: number) => {
+    return db.listRuns(limit ?? 60);
+  });
+
+  ipcMain.handle('hub:get-run', (_event, runId: string) => {
+    return db.getRun(runId);
+  });
+
+  ipcMain.handle('hub:delete-run', (_event, runId: string) => {
+    try {
+      orchestrator.pauseRun(runId);
+    } catch {
+      // ignore if already removed
+    }
+    db.deleteRun(runId);
+    orchestrator.cleanupRunState(runId);
+    lastNotifiedRunStatus.delete(runId);
+    lastDesktopToastKey.delete(runId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('hub:list-events', (_event, runId: string, limit?: number) => {
+    return db.listEvents(runId, limit ?? 800);
+  });
+
+  ipcMain.handle(
+    'hub:create-run',
+    async (
+      _event,
+      payload: {
+        instruction: string;
+        repoPath?: string;
+        topology: WorkflowTopology;
+        roleBindings: Record<RoleSlotId, RoleBinding>;
+        switches: AutomationSwitches;
+        stageConfig?: Partial<SessionStageConfig>;
+        explicitSopId?: string;
+        attachments?: ImageAttachment[];
+        pinnedFiles?: string[];
+        workflowGraph?: WorkflowGraph;
+      },
+    ) => {
+      return orchestrator.createAndStartRun(payload);
+    },
+  );
+
+  ipcMain.handle(
+    'hub:update-role-binding',
+    (_event, runId: string, slotId: RoleSlotId, patch: Partial<RoleBinding>) => {
+      return orchestrator.updateRunRoleBinding(runId, slotId, patch);
+    },
+  );
+
+  ipcMain.handle('hub:update-topology', (_event, runId: string, topology: WorkflowTopology) => {
+    return orchestrator.updateRunTopology(runId, topology);
+  });
+
+  ipcMain.handle(
+    'hub:update-switches',
+    (_event, runId: string, patch: Partial<AutomationSwitches>) => {
+      return orchestrator.updateRunSwitches(runId, patch);
+    },
+  );
+
+  ipcMain.handle(
+    'hub:update-stage-config',
+    (_event, runId: string, patch: Partial<SessionStageConfig>) => {
+      return orchestrator.updateRunStageConfig(runId, patch);
+    },
+  );
+
+  ipcMain.handle(
+    'hub:approve-plan',
+    async (_event, runId: string, opts?: { replan?: boolean; feedback?: string }) => {
+      return orchestrator.approvePlanAndContinue(runId, opts);
+    },
+  );
+
+  ipcMain.handle('hub:pause-run', (_event, runId: string) => {
+    return orchestrator.pauseRun(runId);
+  });
+
+  ipcMain.handle('hub:resume-run', async (_event, runId: string) => {
+    return orchestrator.resumeRun(runId);
+  });
+
+  ipcMain.handle('hub:rerun-checkpoint', async (_event, runId: string, stageKey: string) => {
+    return orchestrator.rerunFromCheckpoint(runId, stageKey);
+  });
+
+  ipcMain.handle(
+    'hub:resolve-arbitration',
+    async (
+      _event,
+      runId: string,
+      decision: 'force_pass_round' | 'retry_more_loops',
+      extraGuidance?: string,
+    ) => {
+      return orchestrator.resolveHumanArbitration(runId, decision, extraGuidance);
+    },
+  );
+
+  ipcMain.handle('hub:merge-run', async (_event, runId: string) => {
+    return orchestrator.mergeRunToMainRepo(runId);
+  });
+
+  ipcMain.handle('hub:discard-run-file', (_event, runId: string, relativePath: string) =>
+    orchestrator.discardRunFile(runId, relativePath));
+
+  ipcMain.handle('hub:open-sandbox', (_event, targetPath: string, mode: SandboxOpenMode) =>
+    openSandbox(targetPath, mode));
+
+  ipcMain.handle('hub:exec-remote-command', (_event, text: string, pushReplyToQq?: boolean) =>
+    params.remoteController.executeRemoteCommand(text, { testMode: true, forceSendReply: Boolean(pushReplyToQq) }));
+  ipcMain.handle('hub:probe-qq-inbound', () => params.remoteController.probeInboundStatus());
+  ipcMain.handle('hub:relaunch-qq-accessible', () => params.remoteController.relaunchQqAccessible());
+
+  ipcMain.handle('hub:revert-run', async (_event, runId: string) => {
+    return orchestrator.revertMergedRun(runId);
+  });
+
+  ipcMain.handle(
+    'hub:submit-follow-up',
+    async (
+      _event,
+      runId: string,
+      payload: {
+        prompt: string;
+        attachments?: ImageAttachment[];
+        pinnedFiles?: string[];
+      },
+    ) => {
+      return orchestrator.submitFollowUp(runId, payload);
+    },
+  );
+
+  ipcMain.handle('hub:send-run-message', (_event, runId: string, payload: Parameters<ControlPlaneOrchestrator['sendRunMessage']>[1]) =>
+    orchestrator.sendRunMessage(runId, payload));
+  ipcMain.handle('hub:update-queued-message', (_event, runId: string, messageId: string, patch: Parameters<ControlPlaneOrchestrator['updateQueuedMessage']>[2]) =>
+    orchestrator.updateQueuedMessage(runId, messageId, patch));
+  ipcMain.handle('hub:remove-queued-message', (_event, runId: string, messageId: string) =>
+    orchestrator.removeQueuedMessage(runId, messageId));
+  ipcMain.handle('hub:steer-queued-message', (_event, runId: string, messageId: string) =>
+    orchestrator.promoteQueuedMessageToSteer(runId, messageId));
+  ipcMain.handle('hub:test-desktop-toast', () => {
+    const payload: DesktopToastPayload = {
+      id: randomUUID(),
+      kind: 'success',
+      title: '系统通知连通性测试',
+      body: '点击此通知可直接唤醒主界面并定位到目标任务会话。',
+      actionLabel: '点击查看会话',
+      timestamp: new Date().toISOString(),
+    };
+    dispatchDesktopToast(payload, { force: true });
+    return { ok: true, payload };
+  });
+
+  // Project Memory & @File Context Pinning
+  ipcMain.handle(
+    'hub:list-repo-files',
+    (_event, repoPath: string, query?: string, limit?: number) => {
+      return listRepoFiles(repoPath, query, limit ?? 80);
+    },
+  );
+
+  ipcMain.handle('hub:get-repo-memory', (_event, repoPath: string) => {
+    return db.getRepoMemory(repoPath);
+  });
+
+  ipcMain.handle(
+    'hub:add-repo-memory',
+    (_event, repoPath: string, content: string, source?: 'manual' | 'audit_promoted') => {
+      return db.addRepoMemoryRule(repoPath, content, source ?? 'manual');
+    },
+  );
+
+  ipcMain.handle('hub:remove-repo-memory', (_event, repoPath: string, ruleId: string) => {
+    return db.removeRepoMemoryRule(repoPath, ruleId);
+  });
+
+  // SOP Playbook Management & Triggers
+  ipcMain.handle('hub:list-sops', () => {
+    return db.listSopPlaybooks();
+  });
+
+  ipcMain.handle('hub:upsert-sop', (_event, sop: SopPlaybook) => {
+    return db.upsertSopPlaybook(sop);
+  });
+
+  ipcMain.handle('hub:delete-sop', (_event, sopId: string) => {
+    db.deleteSopPlaybook(sopId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('hub:promote-run-to-sop', (_event, runId: string) => {
+    return orchestrator.promoteRunToSop(runId);
+  });
+
+  ipcMain.handle('hub:authorize-sop-suggestion', (_event, runId: string) => {
+    return orchestrator.authorizeSopSuggestion(runId);
+  });
+
+  ipcMain.handle(
+    'hub:dismiss-sop-suggestion',
+    (_event, runId: string, ignoreForever?: boolean) => {
+      return orchestrator.dismissSopSuggestion(runId, Boolean(ignoreForever));
+    },
+  );
+
+  ipcMain.handle('hub:upgrade-sop-version', (_event, runId: string, note?: string) => {
+    return orchestrator.upgradeSopVersion(runId, note);
+  });
+
+  ipcMain.handle('hub:export-sop-skill', (_event, sopId: string) => {
+    return orchestrator.exportSopSkill(sopId);
+  });
+
+  ipcMain.handle('hub:import-sop-skill', (_event, markdown: string) => {
+    return orchestrator.importSopSkill(markdown);
+  });
+
+  // Worktree Cache Cleanup, QQ/Channel Notification Bridge, MCP & PR Bundle
+  ipcMain.handle('hub:cleanup-worktrees', async () => {
+    return orchestrator.cleanupFinishedWorktrees();
+  });
+
+  ipcMain.handle(
+    'hub:send-qq-payload',
+    async (
+      _event,
+      payload: {
+        message?: string;
+        filePaths?: string[];
+        targetName?: string;
+        title?: string;
+      },
+    ) => {
+      const settings = db.getConfig().notificationSettings;
+      return sendToPhoneOrChannel({
+        settings,
+        message: payload.message,
+        filePaths: payload.filePaths,
+        overrideTargetName: payload.targetName,
+        title: payload.title,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'hub:test-notification',
+    async (_event, overrideSettings?: Partial<NotificationSettings>) => {
+      const merged: NotificationSettings = {
+        ...db.getConfig().notificationSettings,
+        ...(overrideSettings || {}),
+      };
+      return sendToPhoneOrChannel({
+        settings: merged,
+        title: 'Trio连通性测试',
+        message: `Trio通知测试成功（通道：${merged.channel}，时间：${new Date().toLocaleTimeString()}）`,
+      });
+    },
+  );
+
+  ipcMain.handle('hub:list-mcp-tools', async () => {
+    const servers = db.getConfig().mcpServers || [];
+    return mcpManager.listAllTools(servers);
+  });
+
+  ipcMain.handle('hub:export-pr-bundle', async (_event, runId: string) => {
+    return orchestrator.exportOrCreatePullRequest(runId);
+  });
+
+  return () => {
+    orchestrator.off('run_updated', onRunUpdated);
+    orchestrator.off('telemetry', onTelemetry);
+    orchestrator.off('attention_needed', onAttentionNeeded);
+  };
+}

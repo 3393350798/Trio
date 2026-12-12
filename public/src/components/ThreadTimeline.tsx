@@ -1,0 +1,1189 @@
+import { PlanConsensusDetails } from './PlanConsensusDetails';
+import { TokenTelemetryBar } from './TokenTelemetryBar';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  ChevronRight,
+  FileCode2,
+  GitBranch,
+  GitMerge,
+  GitPullRequest,
+  Loader2,
+  Lock,
+  MessageSquarePlus,
+  Pencil,
+  RefreshCcw,
+  Scale,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Terminal,
+  Undo2,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  activeReviewReports,
+  getRepoBasename,
+  REVIEWER_BADGES,
+  REVIEWER_BY_SLOT,
+  InspectorTab,
+  RUN_STATUS_META,
+  SLOT_SHORT_LABELS,
+} from '../constants/ui';
+import type { AiHubApi, ImageAttachment, MidRunSendMode, TaskRun, TelemetryEvent } from '../types/ipc';
+import {
+  AtFileAutocompletePopover,
+  ComposerAttachActions,
+  ComposerChipsRow,
+  useComposerContext,
+} from './ComposerContextBar';
+
+const QUEUE_ICON_BUTTON = 'rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-25 disabled:hover:bg-transparent';
+
+interface ThreadTimelineProps {
+  run: TaskRun;
+  events: TelemetryEvent[];
+  workflowName: string;
+  onOpenWorkflowSplit: () => void;
+  onApprovePlan: (opts?: { replan?: boolean; feedback?: string }) => void;
+  onResolveArbitration: (
+    decision: 'force_pass_round' | 'retry_more_loops',
+    extraGuidance?: string,
+  ) => void;
+  onMergeRun: () => void;
+  onRevertRun: () => void;
+  onSendMessage: (payload: Parameters<AiHubApi['sendRunMessage']>[1]) => Promise<boolean>;
+  onUpdateQueuedMessage: (messageId: string, patch: Parameters<AiHubApi['updateQueuedMessage']>[2]) => Promise<boolean>;
+  onRemoveQueuedMessage: (messageId: string) => Promise<boolean>;
+  onSteerQueuedMessage: (messageId: string) => Promise<boolean>;
+  onOpenInspector: (tab: InspectorTab) => void;
+  onPromoteRunToSop: () => void;
+  onAuthorizeSopSuggestion: () => void;
+  onDismissSopSuggestion: (ignoreForever?: boolean) => void;
+  onUpgradeSopVersion: () => void;
+}
+
+export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
+  run,
+  events,
+  workflowName,
+  onOpenWorkflowSplit,
+  onApprovePlan,
+  onResolveArbitration,
+  onMergeRun,
+  onRevertRun,
+  onSendMessage,
+  onUpdateQueuedMessage,
+  onRemoveQueuedMessage,
+  onSteerQueuedMessage,
+  onOpenInspector,
+  onPromoteRunToSop,
+  onAuthorizeSopSuggestion,
+  onDismissSopSuggestion,
+  onUpgradeSopVersion,
+}) => {
+  const [planFeedback, setPlanFeedback] = useState('');
+  const [replanMode, setReplanMode] = useState(false);
+  const [arbGuidance, setArbGuidance] = useState('');
+
+  // Follow-up composer state
+  const [followUpPrompt, setFollowUpPrompt] = useState('');
+  const [followUpAttachments, setFollowUpAttachments] = useState<ImageAttachment[]>([]);
+  const [followUpPinnedFiles, setFollowUpPinnedFiles] = useState<string[]>([]);
+  const [submittingFollowUp, setSubmittingFollowUp] = useState(false);
+  const [queueEdit, setQueueEdit] = useState<{ id: string; prompt: string } | null>(null);
+  const [savingQueueEdit, setSavingQueueEdit] = useState(false);
+
+  // 1-Click PR Export & Send-to-Phone (QQ) state
+  const [exportingPr, setExportingPr] = useState(false);
+  const [sendingQq, setSendingQq] = useState(false);
+  const [deliveryBanner, setDeliveryBanner] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const followUpCtx = useComposerContext({
+    repoPath: run.repoPath || '',
+    text: followUpPrompt,
+    onChangeText: setFollowUpPrompt,
+    attachments: followUpAttachments,
+    onChangeAttachments: setFollowUpAttachments,
+    pinnedFiles: followUpPinnedFiles,
+    onChangePinnedFiles: setFollowUpPinnedFiles,
+  });
+
+  // Reset follow-up draft when switching to a different run
+  useEffect(() => {
+    setFollowUpPrompt('');
+    setFollowUpAttachments([]);
+    setFollowUpPinnedFiles([]);
+    setSubmittingFollowUp(false);
+    setDeliveryBanner(null);
+    followUpCtx.closeAutocomplete();
+  }, [run.id]);
+
+  const handleExportPr = async () => {
+    if (!window.aiHub?.exportPrBundle || exportingPr) return;
+    setExportingPr(true);
+    setDeliveryBanner(null);
+    try {
+      const res = await window.aiHub.exportPrBundle(run.id);
+      try {
+        await navigator.clipboard?.writeText(res.prMarkdown);
+      } catch {
+        // Ignore clipboard errors in restricted environments
+      }
+      setDeliveryBanner({
+        ok: true,
+        text: res.prUrl
+          ? `已创建 PR: ${res.prUrl}`
+          : `已生成 PR 审计报告与补丁（已复制 Markdown）`,
+      });
+    } catch (err) {
+      setDeliveryBanner({
+        ok: false,
+        text: `导出失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setExportingPr(false);
+    }
+  };
+
+  const handleSendToPhoneQq = async () => {
+    if (!window.aiHub?.exportPrBundle || !window.aiHub?.sendQqPayload || sendingQq) return;
+    setSendingQq(true);
+    setDeliveryBanner(null);
+    try {
+      const res = await window.aiHub.exportPrBundle(run.id);
+      const filePaths = [res.reportFilePath, res.patchFilePath].filter(Boolean);
+      const qqRes = await window.aiHub.sendQqPayload({
+        message: `【Trio 交付】 ${res.prTitle}`,
+        filePaths,
+      });
+      setDeliveryBanner({
+        ok: qqRes.ok,
+        text: qqRes.ok
+          ? `已发送至「${qqRes.target}」（含 ${qqRes.sentFiles.length} 个交付附件）`
+          : `QQ 投递失败：${qqRes.reason || qqRes.details || '请检查 QQ 手机推送配置'}`,
+      });
+    } catch (err) {
+      setDeliveryBanner({
+        ok: false,
+        text: `QQ 投递异常：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setSendingQq(false);
+    }
+  };
+
+  const st = RUN_STATUS_META[run.status] || RUN_STATUS_META.queued;
+  const repoName = getRepoBasename(run.repoPath);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [events.length, run.status, run.followUps?.length]);
+
+  const isRunning = [
+    'queued',
+    'planning',
+    'executing_round',
+    'cross_reviewing',
+    'final_auditing',
+  ].includes(run.status);
+
+  const isMidRunQueueMode = isRunning || run.status === 'waiting_plan_approval';
+  const queue = run.pendingQueue ?? [];
+  const canSendFollowUp = !submittingFollowUp && Boolean(followUpPrompt.trim());
+  const composerPlaceholder = run.status === 'waiting_plan_approval'
+    ? '方案待确认：输入补充指令…（Enter 加入队列，Ctrl+Shift+Enter 立即反馈并重规划）'
+    : isRunning
+      ? '任务运行中：输入补充指令…（Enter 加入队列排队执行，Ctrl+Shift+Enter 立即插话转向）'
+      : '基于当前工作区继续追问或补充修改指令…（Enter 发送，支持粘贴截图与 @文件）';
+  const canRevert =
+    run.status === 'completed_merged' && Boolean(run.mergedCommitSha) && !run.revertedCommitSha;
+
+  const handleSendFollowUp = async (mode: MidRunSendMode) => {
+    const prompt = followUpPrompt.trim();
+    if (!prompt || submittingFollowUp) return;
+    setSubmittingFollowUp(true);
+    try {
+      const sent = await onSendMessage({
+        prompt,
+        mode,
+        attachments: followUpAttachments.length ? followUpAttachments : undefined,
+        pinnedFiles: followUpPinnedFiles.length ? followUpPinnedFiles : undefined,
+      });
+      if (!sent) return;
+      setFollowUpPrompt('');
+      setFollowUpAttachments([]);
+      setFollowUpPinnedFiles([]);
+      followUpCtx.closeAutocomplete();
+    } finally {
+      setSubmittingFollowUp(false);
+    }
+  };
+
+  const saveQueuedPrompt = async () => {
+    if (!queueEdit?.prompt.trim() || savingQueueEdit) return;
+    setSavingQueueEdit(true);
+    try {
+      if (await onUpdateQueuedMessage(queueEdit.id, { prompt: queueEdit.prompt })) {
+        setQueueEdit((current) => current?.id === queueEdit.id ? null : current);
+      }
+    } finally {
+      setSavingQueueEdit(false);
+    }
+  };
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="max-w-3xl mx-auto py-6 px-6 space-y-4">
+        {/* User Instruction Bubble */}
+        <div className="rounded-2xl bg-[#18181c] border border-white/[0.08] px-4 py-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-[14px] font-medium text-zinc-100 leading-relaxed whitespace-pre-wrap">
+              {run.instruction}
+            </p>
+            <button
+              type="button"
+              onClick={onOpenWorkflowSplit}
+              title={workflowName} data-thread-workflow-trigger
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.07] text-zinc-300 shrink-0 transition-colors"
+            >
+              <GitBranch className="w-3 h-3 text-zinc-400" />
+              <span className="max-w-[180px] truncate">节点工作流 · {workflowName}</span>
+            </button>
+          </div>
+
+          {((run.attachments && run.attachments.length > 0) ||
+            (run.pinnedFiles && run.pinnedFiles.length > 0)) && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {run.attachments?.map((img) => (
+                <div
+                  key={img.id}
+                  title={img.name}
+                  className="h-10 rounded-lg border border-white/10 bg-[#0d0d0f] overflow-hidden inline-flex items-center pr-2 pl-1 gap-1.5 max-w-[160px]"
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    className="h-8 w-8 rounded object-cover shrink-0 bg-black/40"
+                  />
+                  <span className="text-[10.5px] font-mono-code text-zinc-400 truncate">
+                    {img.name}
+                  </span>
+                </div>
+              ))}
+              {run.pinnedFiles?.map((filePath) => (
+                <span
+                  key={filePath}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] font-mono-code text-[10.5px] text-zinc-300 max-w-[220px]"
+                >
+                  <FileCode2 className="w-3 h-3 text-zinc-500 shrink-0" />
+                  <span className="truncate">@{filePath}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-white/[0.05] text-[11px] text-zinc-500">
+            <div className="flex items-center gap-2 flex-wrap min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${st.dot} ${st.pulse ? 'animate-pulse' : ''}`}
+                />
+                {st.label}
+              </span>
+              {run.executionMode === 'deepseek_sop' && run.matchedSopName && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-[10.5px] text-zinc-200">
+                  <Zap className="w-2.5 h-2.5 text-zinc-300" />
+                  {run.matchedSopName}
+                </span>
+              )}
+              {(run.maskedSecretsCount ?? 0) > 0 && (
+                <span
+                  title="原始密码/密钥仅在内存中作为环境变量注入底层执行器，不落盘 SQLite 与日志"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-[10.5px] text-emerald-300"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                  已内存脱敏 {run.maskedSecretsCount} 项凭据
+                </span>
+              )}
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono-code truncate">{repoName}</span>
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono-code text-zinc-400 truncate">
+                {run.integrationBranch}
+              </span>
+            </div>
+
+            {run.statusMessage && (
+              <span className="text-zinc-400 truncate max-w-[320px]">{run.statusMessage}</span>
+            )}
+          </div>
+        </div>
+
+        {/* Inline SOP Escalation Recovery Card */}
+        {run.sopEscalatedFromDeepseek && (
+          <div className="rounded-2xl bg-[#16161a] border border-amber-500/30 p-3.5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-100">
+                <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                DeepSeek SOP 执行遇阻，已由 Carbon × Neon 接管排障恢复
+              </div>
+              <p className="text-[11px] text-zinc-400 truncate max-w-[480px]">
+                原因：{run.sopEscalatedFromDeepseek.reason}
+              </p>
+            </div>
+            {run.sopEscalatedFromDeepseek.upgradedToVersion ? (
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-300 shrink-0">
+                已更新至 SOP v{run.sopEscalatedFromDeepseek.upgradedToVersion}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={onUpgradeSopVersion}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-zinc-100 hover:bg-white text-zinc-950 transition-colors shrink-0"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                一键固化修复方案至 SOP FIX 新版本
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Inline Repetition Trigger SOP Suggestion Card */}
+        {run.sopSuggestion && !run.sopSuggestion.dismissed && (
+          <div className="rounded-2xl bg-[#16161a] border border-white/[0.12] p-4 space-y-2.5">
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-100">
+              <Zap className="w-4 h-4 text-zinc-200 shrink-0" />
+              发现重复任务模式（第 {run.sopSuggestion.occurrenceCount} 次）：{run.sopSuggestion.sopName}
+            </div>
+            <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+              Trio 已通过多轨迹对比自动提炼可变参数槽位与历史防坑护栏。授权后，后续同类任务将直派 DeepSeek 高速执行，高危/不可逆步骤强制受 Astra 前置审计把关。
+            </p>
+            <div className="flex items-center gap-2 flex-wrap pt-0.5">
+              <button
+                type="button"
+                onClick={onAuthorizeSopSuggestion}
+                className="px-3.5 py-1.5 rounded-lg text-[12px] font-medium bg-zinc-100 hover:bg-white text-zinc-950 transition-colors"
+              >
+                授权以后均由 DeepSeek 执行
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissSopSuggestion(false)}
+                className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.05] hover:bg-white/[0.09] text-zinc-300 border border-white/[0.08]"
+              >
+                暂不
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissSopSuggestion(true)}
+                className="px-3 py-1.5 rounded-lg text-[12px] text-zinc-500 hover:text-zinc-300"
+              >
+                不再提示此类
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Stage 1 plan and approval */}
+        {run.plan && (run.status === 'waiting_plan_approval' || Boolean(run.planAuditHistory?.length)) && (
+          <div className={`rounded-2xl bg-[#16161a] border p-4 space-y-3 ${
+            run.status === 'waiting_plan_approval' ? 'border-amber-500/30' : 'border-white/[0.08]'
+          }`}>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-100">
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                {run.status === 'waiting_plan_approval' ? '架构方案与接口契约待确认' : '架构方案与接口契约'}
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenInspector('plan')}
+                className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-zinc-100 transition-colors"
+              >
+                查看完整契约
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+
+            <p className="text-[12.5px] text-zinc-300 leading-relaxed bg-[#0f0f12] border border-white/[0.06] rounded-xl px-3 py-2.5">
+              {run.plan.summary}
+            </p>
+
+            <div className="flex items-center gap-3 text-[11px] text-zinc-500">
+              <span>共拆分 {run.plan.rounds.length} 轮执行里程碑</span>
+            </div>
+
+            <PlanConsensusDetails run={run} />
+
+            {run.status === 'waiting_plan_approval' && replanMode && (
+              <textarea
+                rows={2}
+                value={planFeedback}
+                onChange={(e) => setPlanFeedback(e.target.value)}
+                placeholder="输入你对架构方案、接口契约或任务拆分的修改意见..."
+                autoFocus
+                className="w-full px-3 py-2 rounded-xl text-[12px] bg-[#0d0d0f] border border-white/[0.09] text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-white/25 resize-none"
+              />
+            )}
+
+            {run.status === 'waiting_plan_approval' && (
+              <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onApprovePlan({ replan: false, feedback: planFeedback });
+                    setPlanFeedback('');
+                    setReplanMode(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12px] font-medium bg-zinc-100 hover:bg-white text-zinc-950 transition-colors"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  批准并继续执行
+                </button>
+
+                {!replanMode ? (
+                  <button
+                    type="button"
+                    onClick={() => setReplanMode(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] transition-colors"
+                  >
+                    <RefreshCcw className="w-3.5 h-3.5" />
+                    输入修改意见重排
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onApprovePlan({ replan: true, feedback: planFeedback });
+                      setPlanFeedback('');
+                      setReplanMode(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/35 transition-colors"
+                  >
+                    <RefreshCcw className="w-3.5 h-3.5" />
+                    提交意见并让 Carbon 重排
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {run.rounds.flatMap((round) => round.crossReviews.map((review) => {
+          const reports = activeReviewReports(review);
+          return (
+            <section key={`${round.roundIndex}-${review.workflowGateId ?? 'legacy'}-${review.attempt}`}
+              className="rounded-2xl border border-white/[0.08] bg-[#151519] p-4 space-y-2.5">
+              <div className="flex flex-wrap justify-between gap-2 text-[12px]">
+                <h3 className="font-medium text-zinc-100">
+                  {round.title} · 第 {review.attempt} 次{reports.length === 3 ? '三方盲审' : '交叉审计'}
+                </h3>
+                <button type="button" className="text-zinc-400 hover:text-white"
+                  onClick={() => onOpenInspector('audit')}>查看审计</button>
+              </div>
+              <div className={`grid grid-cols-1 gap-2 ${reports.length === 3 ? 'md:grid-cols-3' : reports.length === 2 ? 'md:grid-cols-2' : ''}`}>
+                {reports.map((report) => {
+                  const reviewer = REVIEWER_BADGES[REVIEWER_BY_SLOT[report.reviewerRole]];
+                  return (
+                    <div key={report.workflowNodeId ?? report.reviewerRole} className="min-w-0 rounded-lg border border-white/[0.08] p-2 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                        <span className={`rounded border px-1.5 py-0.5 ${reviewer.color}`}>{report.workflowNodeTitle ?? reviewer.name}</span>
+                        <span className={report.approved ? 'text-emerald-300' : 'text-rose-300'}>
+                          {report.approved ? '通过' : '退回'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 break-words">{report.summary}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        }))}
+
+        {run.rounds.filter(round => round.verificationStatus).map(round => <details key={'verify-' + round.roundIndex}
+          className="border-b border-white/10 pb-2 text-xs text-zinc-400">
+          <summary className="cursor-pointer">第 {round.roundIndex} 轮 · 终端验证
+            <span className={round.verificationStatus === 'passed' ? 'ml-2 text-emerald-300' : 'ml-2 text-amber-300'}>
+              {({ passed: '通过', failed: '失败', skipped: '未执行', waived: '人工豁免' })[round.verificationStatus!]}
+            </span>
+          </summary>
+          <pre className="mt-2 whitespace-pre-wrap break-words">{round.verificationSummary}</pre>
+        </details>)}
+
+        {/* Inline Gate Card 2: Waiting Human Arbitration */}
+        {run.status === 'waiting_human_arbitration' && (
+          <div className="rounded-2xl bg-[#16161a] border border-amber-500/35 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-100">
+                <Scale className="w-4 h-4 text-amber-400" />
+                {run.executionMode === 'deepseek_sop'
+                  ? '⚠️ 高危/不可逆步骤前置审计已拦截 — 等待人工裁决'
+                  : run.executionMode === 'workflow_graph' ? run.statusMessage : '交叉盲审达到返工上限，等待人工裁决'}
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenInspector('audit')}
+                className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-zinc-100 transition-colors"
+              >
+                查看 Diff 与审计报告
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+
+            {run.executionMode === 'deepseek_sop' && (
+              <p className="text-[12px] text-amber-200/90 leading-relaxed">{run.statusMessage}</p>
+            )}
+
+            <input
+              type="text"
+              value={arbGuidance}
+              onChange={(e) => setArbGuidance(e.target.value)}
+              placeholder={
+                run.executionMode === 'deepseek_sop'
+                  ? '输入补充修复指令（重新校验前置产物与状态后再次审计）...'
+                  : '输入补充指导意见（将作为最高优先级指令注入下一轮返工）...'
+              }
+              className="w-full px-3 py-2 rounded-xl text-[12px] bg-[#0d0d0f] border border-white/[0.09] text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-white/25"
+            />
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  onResolveArbitration('retry_more_loops', arbGuidance);
+                  setArbGuidance('');
+                }}
+                className="px-3.5 py-1.5 rounded-lg text-[12px] font-medium bg-zinc-100 hover:bg-white text-zinc-950 transition-colors"
+              >
+                {run.workflowRuntime?.waiting?.kind === 'verify' ? '重试校验' : run.executionMode === 'deepseek_sop' ? '重新执行并再次前置审计' : '附指导意见继续返工'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onResolveArbitration('force_pass_round')}
+                className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.06] hover:bg-white/[0.1] text-zinc-200 border border-white/[0.08] transition-colors"
+              >
+                {run.workflowRuntime?.waiting?.kind === 'verify' ? '人工豁免本轮验证' : run.executionMode === 'deepseek_sop' ? '人工确认强制放行高危步骤' : '强制放行本轮'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Gate Card 3: Ready to Merge / Final Sign-Off */}
+        {run.status === 'ready_to_merge' && run.finalAudit && (
+          <div className="rounded-2xl bg-[#16161a] border border-emerald-500/30 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-100">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                {run.finalAudit.auditorModel} 终局签发通过
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenInspector('diff')}
+                className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-zinc-100 transition-colors"
+              >
+                查看全量 Diff
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+
+            <p className="text-[12.5px] text-zinc-300 leading-relaxed">
+              {run.finalAudit.executiveSummary}
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11.5px] text-zinc-400">
+              <div className="px-3 py-2 rounded-xl bg-[#0f0f12] border border-white/[0.06]">
+                <span className="text-zinc-500">算法复杂度：</span>
+                {run.finalAudit.algorithmicComplexityVerdict}
+              </div>
+              <div className="px-3 py-2 rounded-xl bg-[#0f0f12] border border-white/[0.06]">
+                <span className="text-zinc-500">并发与安全：</span>
+                {run.finalAudit.securityAndConcurrencyVerdict}
+              </div>
+            </div>
+
+            <div className="pt-0.5 flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={onMergeRun}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-[12px] font-semibold bg-emerald-500/90 hover:bg-emerald-400 text-zinc-950 transition-colors"
+              >
+                <GitMerge className="w-3.5 h-3.5" />
+                一键合并回主分支 ({run.sourceBranch})
+              </button>
+              <button
+                type="button"
+                disabled={exportingPr}
+                onClick={() => void handleExportPr()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-40 text-zinc-200 border border-white/[0.09] transition-colors"
+              >
+                {exportingPr ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <GitPullRequest className="w-3.5 h-3.5" />
+                )}
+                生成 PR / 导出审计包
+              </button>
+              <button
+                type="button"
+                disabled={sendingQq}
+                onClick={() => void handleSendToPhoneQq()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-40 text-zinc-200 border border-white/[0.09] transition-colors"
+              >
+                {sendingQq ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Smartphone className="w-3.5 h-3.5" />
+                )}
+                发至我的手机 (QQ)
+              </button>
+              {run.executionMode !== 'deepseek_sop' && !run.matchedSopId && (
+                <button
+                  type="button"
+                  onClick={onPromoteRunToSop}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200 border border-white/[0.08] transition-colors"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  提炼为 DeepSeek SOP
+                </button>
+              )}
+            </div>
+
+            {deliveryBanner && (
+              <div
+                className={`px-3 py-1.5 rounded-lg border text-[11.5px] ${
+                  deliveryBanner.ok
+                    ? 'bg-emerald-500/[0.08] border-emerald-500/25 text-emerald-200'
+                    : 'bg-rose-500/[0.08] border-rose-500/25 text-rose-200'
+                }`}
+              >
+                {deliveryBanner.text}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Merged Confirmation */}
+        {run.status === 'completed_merged' && (
+          <div className="rounded-xl bg-[#16161a] border border-white/[0.08] px-4 py-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-[12px] text-zinc-200">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  {run.executionMode === 'deepseek_sop'
+                    ? `SOP「${run.matchedSopName || '自动化流程'}」已闭环完成`
+                    : `已成功合并回 ${run.sourceBranch}`}
+                </span>
+                {run.mergedCommitSha && (
+                  <span className="font-mono-code text-[11px] text-zinc-500">
+                    {run.mergedCommitSha.slice(0, 8)}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={exportingPr}
+                  onClick={() => void handleExportPr()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 text-zinc-200 border border-white/[0.08] transition-colors"
+                >
+                  {exportingPr ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <GitPullRequest className="w-3 h-3" />
+                  )}
+                  生成 PR / 导出审计包
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingQq}
+                  onClick={() => void handleSendToPhoneQq()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 text-zinc-200 border border-white/[0.08] transition-colors"
+                >
+                  {sendingQq ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Smartphone className="w-3 h-3" />
+                  )}
+                  发至我的手机 (QQ)
+                </button>
+                {canRevert && (
+                  <button
+                    type="button"
+                    onClick={onRevertRun}
+                    title="通过安全的 git revert 撤销此次合并提交，保留完整 Git 历史"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-amber-500/15 text-zinc-300 hover:text-amber-200 border border-white/[0.08] hover:border-amber-500/30 transition-colors"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    撤销合并 (Revert)
+                  </button>
+                )}
+                {run.executionMode !== 'deepseek_sop' && !run.matchedSopId && (
+                  <button
+                    type="button"
+                    onClick={onPromoteRunToSop}
+                    className="inline-flex items-center gap-1 text-[11.5px] text-zinc-300 hover:text-white transition-colors"
+                  >
+                    <Zap className="w-3 h-3" />
+                    提炼为 DeepSeek SOP
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onOpenInspector('audit')}
+                  className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-zinc-100"
+                >
+                  查看 Diff 与审计报告
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+
+            {deliveryBanner && (
+              <div
+                className={`px-3 py-1.5 rounded-lg border text-[11.5px] ${
+                  deliveryBanner.ok
+                    ? 'bg-emerald-500/[0.08] border-emerald-500/25 text-emerald-200'
+                    : 'bg-rose-500/[0.08] border-rose-500/25 text-rose-200'
+                }`}
+              >
+                {deliveryBanner.text}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Reverted Confirmation */}
+        {run.status === 'reverted' && (
+          <div className="rounded-xl bg-[#16161a] border border-amber-500/25 px-4 py-3 flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-[12px] text-amber-200">
+              <Undo2 className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>已通过 git revert 安全撤销合并提交</span>
+              {run.revertedCommitSha && (
+                <span className="font-mono-code text-[11px] text-zinc-400">
+                  {run.revertedCommitSha.slice(0, 8)}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] text-zinc-500">
+              可在下方继续追问以开启新一轮增量修复
+            </span>
+          </div>
+        )}
+
+        {/* Follow-Up Turns */}
+        {run.followUps && run.followUps.length > 0 && (
+          <div className="space-y-2">
+            {run.followUps.map((fu, idx) => (
+              <div
+                key={fu.id}
+                className="rounded-2xl bg-[#17171b] border border-white/[0.08] px-4 py-3 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                  <span className="inline-flex items-center gap-1.5 text-zinc-300 font-medium">
+                    <MessageSquarePlus className="w-3.5 h-3.5 text-zinc-400" />
+                    追问 Follow-up #{idx + 1}
+                    <span className="font-mono-code text-[10.5px] text-zinc-500">
+                      · Round {fu.roundIndex}
+                    </span>
+                  </span>
+                  <span className="font-mono-code text-[10px] text-zinc-600">
+                    {new Date(fu.timestamp).toLocaleTimeString('zh-CN', {
+                      hour12: false,
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}
+                  </span>
+                </div>
+
+                <p className="text-[13px] text-zinc-100 leading-relaxed whitespace-pre-wrap">
+                  {fu.prompt}
+                </p>
+
+                {((fu.attachments && fu.attachments.length > 0) ||
+                  (fu.pinnedFiles && fu.pinnedFiles.length > 0)) && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                    {fu.attachments?.map((img) => (
+                      <div
+                        key={img.id}
+                        title={img.name}
+                        className="h-10 rounded-lg border border-white/10 bg-[#0d0d0f] overflow-hidden inline-flex items-center pr-2 pl-1 gap-1.5 max-w-[160px]"
+                      >
+                        <img
+                          src={img.dataUrl}
+                          alt={img.name}
+                          className="h-8 w-8 rounded object-cover shrink-0 bg-black/40"
+                        />
+                        <span className="text-[10.5px] font-mono-code text-zinc-400 truncate">
+                          {img.name}
+                        </span>
+                      </div>
+                    ))}
+                    {fu.pinnedFiles?.map((filePath) => (
+                      <span
+                        key={filePath}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] font-mono-code text-[10.5px] text-zinc-300 max-w-[220px]"
+                      >
+                        <FileCode2 className="w-3 h-3 text-zinc-500 shrink-0" />
+                        <span className="truncate">@{filePath}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Activity Timeline Stream */}
+        <div className="space-y-2 pt-1">
+          {events.length === 0 ? (
+            <div className="py-12 text-center text-[12px] text-zinc-500 flex items-center justify-center gap-2">
+              {isRunning && <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />}
+              <span>{isRunning ? '正在调度多模型沙箱执行...' : '暂无活动记录'}</span>
+            </div>
+          ) : (
+            events.map((evt, idx) => {
+              const key = evt.id ?? `${evt.timestamp}-${idx}`;
+              const slotName = evt.slotId ? SLOT_SHORT_LABELS[evt.slotId]?.name : null;
+              const timeStr = new Date(evt.timestamp).toLocaleTimeString('zh-CN', {
+                hour12: false,
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              });
+
+              // Collapsible thought
+              if (evt.kind === 'thought') {
+                return (
+                  <details
+                    key={key}
+                    className="group rounded-xl bg-white/[0.02] border border-white/[0.05] px-3 py-2"
+                  >
+                    <summary className="cursor-pointer list-none flex items-center justify-between gap-2 text-[12px] text-zinc-400 hover:text-zinc-200 select-none">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-600 transition-transform group-open:rotate-90 shrink-0" />
+                        <span className="truncate">
+                          💭 思考过程 · {evt.title}
+                        </span>
+                        {slotName && (
+                          <span className="text-[10.5px] text-zinc-500 shrink-0">({slotName})</span>
+                        )}
+                      </span>
+                      <span className="text-[10px] font-mono-code text-zinc-600 shrink-0">
+                        {timeStr}
+                      </span>
+                    </summary>
+                    {evt.content && (
+                      <pre className="mt-2 pt-2 border-t border-white/[0.05] font-mono-code text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed">
+                        {evt.content}
+                      </pre>
+                    )}
+                  </details>
+                );
+              }
+
+              // Compact single-line monospace pill for tool_call & command
+              if (evt.kind === 'tool_call' || evt.kind === 'command') {
+                const Icon = evt.kind === 'command' ? Terminal : Wrench;
+                return (
+                  <details key={key} className="group">
+                    <summary className="cursor-pointer list-none inline-flex items-center gap-2 max-w-full px-2.5 py-1 rounded-lg bg-white/[0.025] hover:bg-white/[0.05] border border-white/[0.06] text-[11px] font-mono-code text-zinc-400 hover:text-zinc-200 transition-colors">
+                      <Icon className="w-3 h-3 text-zinc-500 shrink-0" />
+                      {slotName && <span className="text-zinc-500 shrink-0">{slotName}</span>}
+                      <span className="truncate">{evt.title}</span>
+                      <span className="text-[10px] text-zinc-600 shrink-0">{timeStr}</span>
+                    </summary>
+                    {evt.content && (
+                      <pre className="mt-1.5 ml-2 p-2.5 rounded-lg bg-[#0d0d0f] border border-white/[0.06] font-mono-code text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-52 overflow-y-auto leading-relaxed">
+                        {evt.content}
+                      </pre>
+                    )}
+                  </details>
+                );
+              }
+
+              // Clean audit verdict card
+              if (evt.kind === 'audit') {
+                const passed =
+                  evt.title.includes('通过') ||
+                  evt.title.includes('PASS') ||
+                  evt.content.includes('PASS');
+                return (
+                  <div
+                    key={key}
+                    className="rounded-xl bg-[#16161a] border border-white/[0.08] p-3.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            passed ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="text-[12.5px] font-medium text-zinc-100 truncate">
+                          {evt.title}
+                        </span>
+                        {evt.modelName && (
+                          <span className="text-[10.5px] font-mono-code text-zinc-500">
+                            {evt.modelName}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenInspector('audit')}
+                        className="inline-flex items-center gap-1 text-[11.5px] text-zinc-300 hover:text-white transition-colors shrink-0"
+                      >
+                        查看 Diff 与审计报告
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                    </div>
+                    {evt.content && (
+                      <p className="text-[12px] text-zinc-400 whitespace-pre-wrap leading-relaxed line-clamp-4">
+                        {evt.content}
+                      </p>
+                    )}
+                  </div>
+                );
+              }
+
+              // Warning / Error
+              if (evt.kind === 'warning' || evt.kind === 'error') {
+                const isErr = evt.kind === 'error';
+                return (
+                  <div
+                    key={key}
+                    className={`rounded-xl border px-3.5 py-2.5 space-y-1 ${
+                      isErr
+                        ? 'bg-rose-500/[0.06] border-rose-500/25 text-rose-200'
+                        : 'bg-amber-500/[0.05] border-amber-500/25 text-amber-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[12px] font-medium">
+                        {isErr ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        )}
+                        <span>{evt.title}</span>
+                      </div>
+                      <span className="text-[10px] font-mono-code opacity-60 shrink-0">
+                        {timeStr}
+                      </span>
+                    </div>
+                    {evt.content && (
+                      <pre className="font-mono-code text-[11px] opacity-85 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                        {evt.content}
+                      </pre>
+                    )}
+                  </div>
+                );
+              }
+
+              // Phase / Delta default card
+              return (
+                <div
+                  key={key}
+                  className="rounded-xl bg-[#151519] border border-white/[0.06] px-3.5 py-2.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 shrink-0" />
+                      {slotName && (
+                        <span className="text-[11px] font-medium text-zinc-400 shrink-0">
+                          {slotName}
+                        </span>
+                      )}
+                      <span className="text-[12.5px] font-medium text-zinc-200 truncate">
+                        {evt.title}
+                      </span>
+                      {evt.modelName && (
+                        <span className="text-[10.5px] font-mono-code text-zinc-500 truncate">
+                          {evt.modelName}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[10px] font-mono-code text-zinc-600 shrink-0">
+                      {timeStr}
+                    </span>
+                  </div>
+                  {evt.content && (
+                    <p className="text-[12px] text-zinc-400 whitespace-pre-wrap break-words leading-relaxed">
+                      {evt.content}
+                    </p>
+                  )}
+                </div>
+              );
+            })
+          )}
+
+          {isRunning && events.length > 0 && (
+            <div className="flex items-center gap-2 px-2 py-2 text-[11.5px] text-zinc-500">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
+              <span>{run.statusMessage || '正在执行中...'}</span>
+            </div>
+          )}
+        </div>
+
+        <div ref={bottomRef} />
+        </div>
+      </div>
+
+      {/* Sticky Bottom Follow-Up Composer (outside scroll container) */}
+      <div className="shrink-0 border-t border-white/[0.07] bg-[#121215]/95 backdrop-blur-sm px-6 py-3">
+          <div className="max-w-3xl mx-auto">
+            {queue.length > 0 && (
+              <section className="rounded-xl bg-[#16161a] border border-white/[0.09] mb-2.5 p-2.5 space-y-1.5">
+                <h3 className="text-xs font-semibold text-zinc-200">待执行消息队列 ({queue.length})</h3>
+                <ol className="max-h-[min(25vh,12rem)] space-y-1 overflow-y-auto">
+                  {queue.map((message, index) => (
+                    <li key={message.id} className="flex min-w-0 items-center gap-2 rounded-lg bg-white/[0.04] px-2 py-1.5 text-xs">
+                      <span className="shrink-0 tabular-nums text-zinc-500">#{index + 1}</span>
+                      {queueEdit?.id === message.id ? (
+                        <>
+                          <textarea
+                            autoFocus
+                            aria-label="编辑排队消息"
+                            rows={1}
+                            value={queueEdit.prompt}
+                            disabled={savingQueueEdit}
+                            onChange={(event) => setQueueEdit({ ...queueEdit, prompt: event.target.value })}
+                            onKeyDown={(event) => {
+                              if (event.nativeEvent.isComposing) return;
+                              if (event.key === 'Escape') setQueueEdit(null);
+                              if (event.key === 'Enter' && !event.shiftKey) {
+                                event.preventDefault();
+                                void saveQueuedPrompt();
+                              }
+                            }}
+                            className="min-w-0 flex-1 resize-y rounded-md border border-white/15 bg-black/25 px-2 py-1 text-zinc-100"
+                          />
+                          <button type="button" disabled={!queueEdit.prompt.trim() || savingQueueEdit} onClick={() => void saveQueuedPrompt()} className={QUEUE_ICON_BUTTON}>保存</button>
+                          <button type="button" onClick={() => setQueueEdit(null)} className={QUEUE_ICON_BUTTON}>取消</button>
+                        </>
+                      ) : (
+                        <>
+                          <button type="button" onClick={() => setQueueEdit({ id: message.id, prompt: message.prompt })} title={message.prompt} className="min-w-0 flex-1 truncate text-left text-zinc-200 hover:text-white">
+                            {message.prompt}
+                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button type="button" aria-label="编辑消息" title="编辑消息" onClick={() => setQueueEdit({ id: message.id, prompt: message.prompt })} className={QUEUE_ICON_BUTTON}>
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            {queue.length > 1 && (
+                              <>
+                                <button type="button" aria-label="上移消息" title="上移消息" disabled={index === 0} onClick={() => void onUpdateQueuedMessage(message.id, { direction: 'up' })} className={QUEUE_ICON_BUTTON}><ArrowUp className="h-3.5 w-3.5" /></button>
+                                <button type="button" aria-label="下移消息" title="下移消息" disabled={index === queue.length - 1} onClick={() => void onUpdateQueuedMessage(message.id, { direction: 'down' })} className={QUEUE_ICON_BUTTON}><ArrowDown className="h-3.5 w-3.5" /></button>
+                              </>
+                            )}
+                            {isMidRunQueueMode && (
+                              <button type="button" onClick={() => void onSteerQueuedMessage(message.id)} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-amber-300 hover:bg-amber-400/10">
+                                <Zap className="h-3.5 w-3.5" />立即插话
+                              </button>
+                            )}
+                            <button type="button" aria-label="删除排队消息" title="删除排队消息" onClick={() => void onRemoveQueuedMessage(message.id)} className={QUEUE_ICON_BUTTON}><X className="h-3.5 w-3.5" /></button>
+                          </div>
+                        </>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
+            <div className="relative rounded-2xl bg-[#18181c] border border-white/[0.09] focus-within:border-white/20 shadow-xl shadow-black/40 p-2.5 transition-colors">
+              <AtFileAutocompletePopover
+                open={followUpCtx.isAutocompleteOpen}
+                query={followUpCtx.activeQuery}
+                candidates={followUpCtx.candidates}
+                loading={followUpCtx.loadingFiles}
+                activeIndex={followUpCtx.activeIndex}
+                placement="top"
+                onHoverIndex={followUpCtx.setActiveIndex}
+                onSelect={followUpCtx.handleSelectFile}
+                onClose={followUpCtx.closeAutocomplete}
+              />
+
+              <ComposerChipsRow
+                attachments={followUpAttachments}
+                pinnedFiles={followUpPinnedFiles}
+                onRemoveAttachment={followUpCtx.removeAttachment}
+                onRemovePinnedFile={followUpCtx.removePinnedFile}
+              />
+
+              <textarea
+                ref={followUpCtx.textareaRef}
+                rows={2}
+                value={followUpPrompt}
+                readOnly={submittingFollowUp}
+                onChange={followUpCtx.handleTextChange}
+                onPaste={(e) => void followUpCtx.handlePaste(e)}
+                onClick={(e) =>
+                  followUpCtx.syncAtFromElement(followUpPrompt, e.currentTarget.selectionStart)
+                }
+                onKeyDown={(e) =>
+                  followUpCtx.handleKeyDown(e, () => void handleSendFollowUp('queue'), canSendFollowUp,
+                    isMidRunQueueMode ? () => void handleSendFollowUp('steer') : undefined)
+                }
+                placeholder={composerPlaceholder}
+                className="w-full bg-transparent text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-500 resize-none focus:outline-none px-1 py-0.5"
+              />
+
+              <div className="mt-2 pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 min-w-0">
+                  <ComposerAttachActions
+                    hasRepo={Boolean(run.repoPath?.trim())}
+                    imageCount={followUpAttachments.length}
+                    pinnedCount={followUpPinnedFiles.length}
+                    fileInputRef={followUpCtx.fileInputRef}
+                    onFileInputChange={(e) => void followUpCtx.handleFileInputChange(e)}
+                    onOpenImagePicker={followUpCtx.openImagePicker}
+                    onTriggerAt={followUpCtx.triggerAtButton}
+                  />
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                {isMidRunQueueMode && (
+                  <button type="button" disabled={!canSendFollowUp} onClick={() => void handleSendFollowUp('steer')}
+                    title="立即插话 (Ctrl+Shift+Enter)" className="inline-flex h-7 items-center gap-1 rounded-full border border-amber-400/25 px-2.5 text-xs text-amber-300 hover:bg-amber-400/10 disabled:opacity-30">
+                    <Zap className="h-3.5 w-3.5" />立即插话
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleSendFollowUp('queue')}
+                  disabled={!canSendFollowUp}
+                  title={isMidRunQueueMode ? '加入队列 (Enter)' : '发送消息 (Enter)'}
+                  aria-label={isMidRunQueueMode ? '加入队列' : '发送消息'}
+                  className="h-7 min-w-7 gap-1 px-2 rounded-full bg-zinc-100 text-xs text-zinc-950 hover:bg-white disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition-all shrink-0"
+                >
+                  {submittingFollowUp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ArrowUp className="w-3.5 h-3.5 stroke-[2.25]" />
+                  )}
+                  {isMidRunQueueMode && '加入队列'}
+                </button>
+                </div>
+              </div>
+            </div>
+            <div className="px-2 pt-2.5 flex justify-center">
+              <TokenTelemetryBar metrics={run.usageMetrics} />
+            </div>
+          </div>
+        </div>
+    </div>
+  );
+};
