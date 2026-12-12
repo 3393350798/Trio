@@ -9,6 +9,7 @@ import { ControlPlaneOrchestrator } from './core/orchestrator.ts';
 import { QqInboundRemoteController } from './core/qqInboundPoller.ts';
 import { SopScheduler } from './core/sopScheduler.ts';
 import { registerIpcHandlers } from './ipc.ts';
+import { registerUpdates } from './updates.ts';
 import { workflowSmokeScript } from './workflowSmoke.ts';
 import { APP_USER_MODEL_ID, createAppIcon, DesktopToastManager } from './desktopToast.ts';
 
@@ -269,7 +270,8 @@ app.whenReady().then(() => {
     },
   });
 
-  cleanupIpc = registerIpcHandlers({
+  const cleanupUpdates = registerUpdates(db, () => mainWindow, () => orchestrator.isBusyForUpdate(), isSmokeTest);
+  const cleanupHub = registerIpcHandlers({
     db,
     orchestrator,
     getWindow: () => mainWindow,
@@ -278,6 +280,10 @@ app.whenReady().then(() => {
     onConfigChanged: applyRuntimeSettings,
     isSmokeTest,
   });
+  cleanupIpc = () => {
+    cleanupUpdates();
+    cleanupHub();
+  };
 
   if (!isSmokeTest) {
     scheduler = new SopScheduler({ db, orchestrator });

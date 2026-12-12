@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { LocalModelSettings } from './LocalModelSettings';
+import { UpdatePanel } from './UpdatePanel';
+import type { UpdateState } from '../../electron/core/updater.ts';
 import {
   AppWindow,
   CheckCircle2,
@@ -39,6 +41,7 @@ import type {
 } from '../types/ipc';
 
 interface SettingsModalProps {
+  update?: UpdateState;
   onToggleSwitch: (key: keyof AutomationSwitches, value: boolean | number) => void;
   cliStatuses: CliToolStatus[];
   initialTab?: SettingsTab;
@@ -104,7 +107,7 @@ function parseFilePaths(raw: string): string[] {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   config, cliStatuses, initialTab = 'channels', onSave, onNotificationSettingsSaved,
-  onClose, onToggleSwitch
+  onClose, onToggleSwitch, update
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const claudeStatus = cliStatuses.find((status) => status.name === 'claude');
@@ -1383,6 +1386,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* TAB 4: 模型与系统 */}
           {activeTab === 'models_system' && (
             <>
+              {update && <UpdatePanel state={update} />}
               <section className="space-y-3 rounded-xl border border-white/10 bg-[#101014] p-3.5"
                 aria-label="全局运行安全护栏">
                 <h3 className="text-[12px] font-semibold text-zinc-200">全局运行安全护栏</h3>

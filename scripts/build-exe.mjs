@@ -98,7 +98,7 @@ async function main() {
   const minimalPkg = {
     name: 'ai-coding-control-plane',
     productName: 'Trio',
-    version: '1.0.0',
+    version: JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version,
     main: 'dist-electron/main.cjs',
   };
   fs.writeFileSync(

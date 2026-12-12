@@ -1,3 +1,4 @@
+import type { UpdateAction, UpdateState } from '../../electron/core/updater.ts';
 import type {
   ArchitecturePlan,
   AutomationSwitches,
@@ -129,6 +130,8 @@ export interface BootstrapPayload {
 }
 
 export interface AiHubApi {
+  updateApp: (action: UpdateAction) => Promise<UpdateState>;
+  onUpdateState: (callback: (state: UpdateState) => void) => () => void;
   sendRunMessage: (
     runId: string,
     payload: { prompt: string; attachments?: ImageAttachment[]; pinnedFiles?: string[]; mode?: MidRunSendMode },

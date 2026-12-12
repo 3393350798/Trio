@@ -1,7 +1,7 @@
 {
   "name": "ai-coding-control-plane",
   "productName": "Trio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Trio (三重奏) — Claude · Gemini · GPT Tri-Party Coding & Audit Desktop App",
   "main": "dist-electron/main.cjs",
   "private": true,
@@ -10,11 +10,13 @@
     "build:electron": "node scripts/build-electron.mjs",
     "build": "npm run build:renderer && npm run build:electron",
     "build:exe": "npm run build && node scripts/build-exe.mjs",
+    "build:release": "npm run build:exe && node scripts/build-release.mjs",
     "start": "npm run build && electron .",
     "launch": "electron .",
     "dev:renderer": "vite --port 5179 --strictPort",
     "dev": "npm run build:electron && concurrently -k \"npm run dev:renderer\" \"wait-on tcp:5179 && cross-env VITE_DEV_SERVER_URL=http://localhost:5179 electron .\"",
-    "test": "node --experimental-strip-types tests/e2e-orchestrator.test.ts"
+    "test:updater": "node --experimental-strip-types --test tests/updater.test.ts",
+    "test": "npm run test:updater && node --experimental-strip-types tests/e2e-orchestrator.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

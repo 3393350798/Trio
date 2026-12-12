@@ -54,6 +54,15 @@ export function workflowSmokeScript(): string {
     click('[data-settings-tab="mcp"]', settings());
     await wait(() => settings()?.innerText.includes('已配置 MCP Servers'), 'MCP settings did not render');
     click('[data-settings-tab="models_system"]', settings());
+    const updates = await wait(() => settings()?.querySelector('[aria-label="应用更新"]'), 'update panel missing');
+    const state = await window.aiHub.updateApp('status');
+    check(updates.innerText.includes('Trio v' + state.current) && state.automatic, 'update version or defaults missing');
+    if (state.mode !== 'source') {
+      click('input[type="checkbox"]', updates);
+      await wait(async () => !(await window.aiHub.updateApp('status')).automatic, 'update toggle failed');
+    }
+    clickText('检查更新', updates);
+    await wait(() => updates.innerText.includes('检查未完成'), 'offline check failure missing');
     const guardrails = await wait(() => settings()?.querySelector('[aria-label="全局运行安全护栏"]'), 'system guardrails did not render');
     const failover = [...guardrails.querySelectorAll('label')]
       .find((label) => label.textContent.includes('CLI/API 故障自动转移'))?.querySelector('input');

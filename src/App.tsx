@@ -4,6 +4,7 @@ import { HeroComposer } from './components/HeroComposer';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { ProjectMemoryModal } from './components/ProjectMemoryModal';
 import { SettingsModal } from './components/SettingsModal';
+import type { UpdateState } from '../electron/core/updater.ts';
 import { Sidebar } from './components/Sidebar';
 import { SopLibraryModal } from './components/SopLibraryModal';
 import { ThreadTimeline } from './components/ThreadTimeline';
@@ -59,7 +60,15 @@ export const App: React.FC = () => {
   const [workflowModal, setWorkflowModal] = useState<{ mode: 'import' | 'share'; graph: WorkflowGraph }>();
   const [sopModalOpen, setSopModalOpen] = useState(false);
   const [memoryModalRepoPath, setMemoryModalRepoPath] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<'channels' | 'models_system' | null>(null);
+  const [update, setUpdate] = useState<UpdateState>();
+  const [dismissedUpdate, setDismissedUpdate] = useState<string>();
+  useEffect(() => {
+    if (!window.aiHub?.onUpdateState) return;
+    const unsubscribe = window.aiHub.onUpdateState(setUpdate);
+    void window.aiHub.updateApp('status').then(state => setUpdate(previous => previous ?? state));
+    return unsubscribe;
+  }, []);
   const [launching, setLaunching] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
 
@@ -578,12 +587,20 @@ export const App: React.FC = () => {
             }}
             onDeleteRun={(id) => void handleDeleteRun(id)}
             onRefreshClis={() => void handleRefreshClis()}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSettings={() => setSettingsOpen('channels')}
           />
         )}
 
         {/* Zone 2: Center Canvas */}
         <main className="flex-1 min-w-0 h-full bg-[#121215] flex flex-col overflow-hidden relative">
+          {update?.latest && ['available', 'ready'].includes(update.phase) &&
+            dismissedUpdate !== `${update.latest}-${update.phase}` && !settingsOpen && (
+            <div className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-400/10 px-4 py-2 text-xs text-violet-100">
+              <span className="flex-1">Trio v{update.latest} {update.phase === 'ready' ? '已下载并通过校验' : '现已发布'}</span>
+              <button className="font-semibold hover:underline" onClick={() => setSettingsOpen('models_system')}>查看更新</button>
+              <button className="text-zinc-400 hover:text-white" onClick={() => setDismissedUpdate(`${update.latest}-${update.phase}`)}>稍后</button>
+            </div>
+          )}
           {/* Subtle Notification / Error Toast Strip */}
           {(banner || activeRun?.errorMessage) && (
             <div
@@ -764,6 +781,8 @@ export const App: React.FC = () => {
       {/* Credentials & Custom Models Settings Modal */}
       {settingsOpen && config && (
         <SettingsModal
+          initialTab={settingsOpen}
+          update={update}
           config={config}
           cliStatuses={cliStatuses}
           onToggleSwitch={handleToggleSwitch}
@@ -771,7 +790,7 @@ export const App: React.FC = () => {
           onNotificationSettingsSaved={(notificationSettings) => {
             setConfig((current) => current && { ...current, notificationSettings });
           }}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => setSettingsOpen(null)}
         />
       )}
     </div>

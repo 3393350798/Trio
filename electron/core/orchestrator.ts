@@ -98,6 +98,12 @@ export class ControlPlaneOrchestrator extends EventEmitter {
   private readonly mergingRepos = new Set<string>();
   private readonly editingSandboxes = new Set<string>();
 
+  isBusyForUpdate(): boolean {
+    return Boolean(this.activeAborts.size || this.pipelineStops.size || this.startingFollowUps.size ||
+      this.mergingRepos.size || this.editingSandboxes.size || this.steeringRunIds.size ||
+      this.listRemoteRuns(['queued', 'planning', 'executing_round', 'cross_reviewing', 'final_auditing'], 1).length);
+  }
+
   listRemoteRuns(statuses?: RunStatus[], limit = 5): TaskRun[] {
     return this.db.listRuns(limit, statuses);
   }

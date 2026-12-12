@@ -158,6 +158,16 @@ export class HubDatabase {
     return path.resolve(trimmed).replace(/[\\/]+$/, '').toLowerCase();
   }
 
+  getAutoUpdateCheck(): boolean {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('auto_update_check');
+    return row?.value !== 'false';
+  }
+
+  setAutoUpdateCheck(enabled: boolean): void {
+    this.db.prepare('INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?)')
+      .run('auto_update_check', String(enabled));
+  }
+
   getConfig(): AppPersistedConfig {
     const row = this.db
       .prepare('SELECT value FROM kv_settings WHERE key = ?')

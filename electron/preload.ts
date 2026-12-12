@@ -23,6 +23,12 @@ import type {
 } from './core/types.ts';
 
 const api = {
+  updateApp: (action: Parameters<AiHubApi['updateApp']>[0]) => ipcRenderer.invoke('hub:update', action),
+  onUpdateState: (callback: Parameters<AiHubApi['onUpdateState']>[0]) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: Parameters<typeof callback>[0]) => callback(state);
+    ipcRenderer.on('hub:update-state', listener);
+    return () => ipcRenderer.removeListener('hub:update-state', listener);
+  },
   sendRunMessage: (runId: string, payload: Parameters<AiHubApi['sendRunMessage']>[1]): Promise<TaskRun> =>
     ipcRenderer.invoke('hub:send-run-message', runId, payload),
   updateQueuedMessage: (runId: string, messageId: string, patch: Parameters<AiHubApi['updateQueuedMessage']>[2]): Promise<TaskRun> =>
