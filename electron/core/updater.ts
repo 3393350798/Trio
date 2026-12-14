@@ -4,8 +4,8 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
-export const RELEASES = 'https://github.com/3393350798/Trio/releases';
-const SOURCES = [`${RELEASES}/latest/download/latest.json`, 'https://api.github.com/repos/3393350798/Trio/releases/latest'];
+export const RELEASES = 'https://github.com/ZaneLiu114514/Trio/releases';
+const SOURCES = [`${RELEASES}/latest/download/latest.json`, 'https://api.github.com/repos/ZaneLiu114514/Trio/releases/latest'];
 const VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
@@ -44,7 +44,9 @@ export function parseRelease(data: unknown, current: string): Release | null {
   const name = `Trio-v${version}-windows-x64-setup.exe`;
   const url = `${RELEASES}/download/v${version}/${name}`;
   const asset = Array.isArray(payload.assets) && payload.assets.find(candidate => candidate?.name === name);
-  if (!asset || asset.browser_download_url !== url || !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
+  const legacyUrl = `https://github.com/3393350798/Trio/releases/download/v${version}/${name}`;
+  if (!asset || (asset.browser_download_url !== url && asset.browser_download_url !== legacyUrl) ||
+    !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
     asset.size > 512 * 1024 * 1024 || typeof asset.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest)) {
     throw new Error('缺少可验证的 Windows x64 安装程序');
   }

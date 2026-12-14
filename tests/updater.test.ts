@@ -57,6 +57,17 @@ test('only newer stable releases with the exact repository, asset, size and dige
   }
 });
 
+test('legacy manifests upgrade through the canonical repository only', () => {
+  const release = manifest('1.2.0');
+  const asset = release.assets[0];
+  const canonical = 'https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/Trio-v1.2.0-windows-x64-setup.exe';
+  assert.equal(asset.browser_download_url, canonical);
+  asset.browser_download_url = canonical.replace('ZaneLiu114514', '3393350798');
+  assert.equal(parseRelease(release, '1.1.1')?.url, canonical);
+  asset.browser_download_url = canonical.replace('ZaneLiu114514', 'different-owner');
+  assert.throws(() => parseRelease(release, '1.1.1'));
+});
+
 test('manual retry, fallback to API, no downgrade or download in source mode', async context => {
   const { updater, mock, calls } = fixture(context, 'source');
   mock.offline = true;
