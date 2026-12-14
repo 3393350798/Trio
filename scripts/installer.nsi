@@ -16,6 +16,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "Trio 三重奏 Windows x64"
 VIAddVersionKey "FileVersion" "${VERSION}"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ShowInstallDirectory
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE ValidateInstallDirectory
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择可写的独立文件夹。升级时建议保留原目录。"
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Trio.exe"
 !insertmacro MUI_PAGE_FINISH
@@ -26,6 +30,33 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 Var Stage
 Var UpdatePid
 Var Portable
+
+Function ShowInstallDirectory
+  ${If} $UpdatePid != ""
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function ValidateInstallDirectory
+  ${GetRoot} "$INSTDIR" $0
+  ${If} $0 == ""
+  ${OrIf} $INSTDIR == $0
+  ${OrIf} $INSTDIR == "$0\"
+    Goto invalidDir
+  ${EndIf}
+  ${DirState} "$INSTDIR" $1
+  ${If} $1 == 1
+    IfFileExists "$INSTDIR\Trio.exe" 0 invalidDir
+    IfFileExists "$INSTDIR\resources\app\package.json" 0 invalidDir
+  ${EndIf}
+  ClearErrors
+  Return
+  invalidDir:
+    MessageBox MB_ICONSTOP|MB_OK "请选择空文件夹、新文件夹或原有的 Trio 目录。" /SD IDOK
+    IfSilent 0 +2
+    SetErrorLevel 1
+    Abort
+FunctionEnd
 
 Function .onInit
   ${GetParameters} $0
@@ -45,7 +76,7 @@ Function .onInit
   ${EndIf}
   Return
   invalid:
-    MessageBox MB_ICONSTOP "无法更新。请完全退出 Trio 后手动安装。"
+    MessageBox MB_ICONSTOP "无法更新。请完全退出 Trio 后手动安装。" /SD IDOK
     SetErrorLevel 1
     Quit
 FunctionEnd
@@ -72,6 +103,7 @@ FunctionEnd
 
 Section "Trio"
   SetShellVarContext current
+  Call ValidateInstallDirectory
   CreateDirectory "$INSTDIR"
   ClearErrors
   GetTempFileName $Stage "$INSTDIR"
@@ -106,7 +138,7 @@ Section "Trio"
     IfErrors failed
     RMDir /r "$Stage"
   failed:
-    MessageBox MB_ICONSTOP "无法完成安装。请退出所有 Trio 实例，检查磁盘空间和目录权限后重试。"
+    MessageBox MB_ICONSTOP "无法完成安装。请退出所有 Trio 实例，检查磁盘空间和目录权限后重试。" /SD IDOK
     SetErrorLevel 1
     Quit
   done:
@@ -119,8 +151,11 @@ Section "Uninstall"
   MessageBox MB_ICONSTOP "请先完全退出 Trio。"
   Abort
   !insertmacro RemoveFiles
-  Delete "$SMPROGRAMS\Trio 三重奏.lnk"
-  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  ${If} $0 == $INSTDIR
+    Delete "$SMPROGRAMS\Trio 三重奏.lnk"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${EndIf}
   Delete "$INSTDIR\Uninstall-Trio.exe"
   RMDir "$INSTDIR"
 SectionEnd
