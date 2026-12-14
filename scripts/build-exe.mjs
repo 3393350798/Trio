@@ -95,6 +95,7 @@ async function main() {
 
   const appDir = path.join(appReleaseDir, 'resources', 'app');
   fs.mkdirSync(appDir, { recursive: true });
+  fs.copyFileSync(path.join(projectRoot, 'LICENSE'), path.join(appReleaseDir, 'LICENSE-Trio.txt'));
 
   const minimalPkg = {
     name: 'ai-coding-control-plane',
