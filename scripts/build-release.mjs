@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildInstallerArtwork } from './windows-branding.mjs';
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Requires Windows x64');
 const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
@@ -31,6 +32,7 @@ const macros = [
   '!macroend',
 ];
 fs.writeFileSync(path.join(release, 'files.nsh'), macros.join('\r\n') + '\r\n');
+buildInstallerArtwork(release);
 execFileSync(process.env.MAKENSIS || 'makensis.exe', [
   '/V2', '/INPUTCHARSET', 'UTF8', `/DVERSION=${version}`, `/DOUT=${release}`, 'scripts/installer.nsi',
 ], { stdio: 'inherit' });

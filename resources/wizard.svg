@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="328" height="628" viewBox="0 0 164 314">
+  <defs>
+    <linearGradient id="background" x2="0.45" y2="1">
+      <stop stop-color="#28283b"/><stop offset="1" stop-color="#111119"/>
+    </linearGradient>
+    <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="6" cy="6" r="0.65" fill="#babbd5" opacity="0.2"/>
+    </pattern>
+  </defs>
+  <rect width="164" height="314" fill="url(#background)"/>
+  <rect width="164" height="314" fill="url(#grid)"/>
+  <image x="43" y="62" width="78" height="78" xlink:href="trio.png"/>
+  <text x="82" y="176" text-anchor="middle" font-family="Segoe UI" font-weight="700" font-size="30" fill="#fff">Trio</text>
+  <g stroke-width="2" fill="#171721">
+    <path d="M-8 268H26C71 268 64 221 111 221H174" fill="none" stroke="#b9a4ff"/>
+    <path d="M-8 288H42C87 288 80 241 127 241H174" fill="none" stroke="#72f1cc"/>
+    <path d="M-8 308H58C103 308 96 261 143 261H174" fill="none" stroke="#ffb185"/>
+    <circle cx="26" cy="268" r="4" stroke="#b9a4ff"/>
+    <circle cx="85" cy="264.5" r="4" stroke="#72f1cc"/>
+    <circle cx="143" cy="261" r="4" stroke="#ffb185"/>
+  </g>
+</svg>

@@ -38,7 +38,7 @@ Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接�
 
 当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
 
-从当前源码构建的安装版可在欢迎页后选择新文件夹、空文件夹或已有 Trio 目录，自动更新沿用当前路径。上表的 v1.1.1 安装包还没有目录选择页。
+**从当前源码构建的安装版**：选择新文件夹、空文件夹或已有 Trio 目录后，可以分别勾选桌面和开始菜单快捷方式。首次安装默认只勾选开始菜单，完成时可选择立即启动。自动更新沿用原路径，不会重新创建已删除的快捷方式。上表的 v1.1.1 安装包尚无目录和快捷方式选择页。
 
 > **首次启动**：在左下角「设置 → QQ 手机推送」检查通知。默认开启的「我的手机」推送可能发送任务进度和交付物，不需要时请先关闭并保存。
 
@@ -178,7 +178,7 @@ npm start
 | `npm run build:exe` | 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |
 | `npm run build:release` | 生成 Windows x64 安装程序、便携 ZIP、`latest.json` 和 `SHA256SUMS.txt` |
 
-打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。同步 `package.json` 和锁文件的版本号，可用 `TRIO_RELEASE_NOTES` 设置更新摘要。把四个发行文件一起上传到同版本的 `vx.y.z` 正式 Release。客户端先查询 `latest.json`，失败时尝试 GitHub Releases API。
+打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。应用与安装向导的图标由 `resources/trio.svg` 自动生成，无需另装绘图工具。同步 `package.json` 和锁文件的版本号，可用 `TRIO_RELEASE_NOTES` 设置更新摘要。把四个发行文件一起上传到同版本的 `vx.y.z` 正式 Release。客户端先查询 `latest.json`，失败时尝试 GitHub Releases API。
 
 项目结构：[界面](./src/) · [工作流引擎与模型驱动](./electron/core/) · [自动化测试](./tests/) · [构建脚本](./scripts/) · [桥接资源](./resources/)
 

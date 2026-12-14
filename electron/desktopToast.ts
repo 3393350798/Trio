@@ -61,17 +61,12 @@ export class DesktopToastManager {
     const isPackaged = app.isPackaged || path.basename(process.execPath).toLowerCase() === 'trio.exe';
     if (!appData || !isPackaged) return;
 
-    const shortcutPath = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', APP_DISPLAY_NAME + '.lnk');
-    const shortcut = {
-      target: process.execPath,
-      cwd: path.dirname(process.execPath),
-      description: APP_DISPLAY_NAME,
-      appUserModelId: APP_USER_MODEL_ID,
-    };
+    const shortcutPath = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Trio 三重奏.lnk');
     try {
-      await fs.mkdir(path.dirname(shortcutPath), { recursive: true });
-      if (!shell.writeShortcutLink(shortcutPath, 'create', shortcut)) {
-        shell.writeShortcutLink(shortcutPath, 'update', shortcut);
+      const link = shell.readShortcutLink(shortcutPath);
+      if (link.target.toLowerCase() === process.execPath.toLowerCase() && !link.args &&
+          (!link.description || link.description === 'Trio 三重奏') && link.appUserModelId !== APP_USER_MODEL_ID) {
+        shell.writeShortcutLink(shortcutPath, 'update', { target: link.target, appUserModelId: APP_USER_MODEL_ID });
       }
     } catch {
       // Shortcut registration is best-effort for the current Windows user.
