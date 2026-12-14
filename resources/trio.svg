@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Trio 三重奏</title>
+  <defs>
+    <linearGradient id="base" x2="0.35" y2="1">
+      <stop stop-color="#303042"/><stop offset="1" stop-color="#101016"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0.25" y2="1">
+      <stop stop-color="#62627a"/><stop offset="1" stop-color="#262630"/>
+    </linearGradient>
+    <linearGradient id="violet" x2="0" y2="1">
+      <stop stop-color="#d8ccff"/><stop offset="1" stop-color="#aa87ff"/>
+    </linearGradient>
+    <linearGradient id="mint" x2="0" y2="1">
+      <stop stop-color="#a7ffe7"/><stop offset="1" stop-color="#4de0ba"/>
+    </linearGradient>
+    <linearGradient id="apricot" x2="0" y2="1">
+      <stop stop-color="#ffd3a1"/><stop offset="1" stop-color="#ff9268"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="57" fill="url(#base)" stroke="url(#rim)" stroke-width="4"/>
+  <g stroke-linejoin="round" stroke-width="4" transform="translate(32 48) scale(2)">
+    <path d="M8 57l22-42q4-8 13-8h1L18 57q-4 8-13 8H4Z" fill="url(#violet)" stroke="url(#violet)"/>
+    <path d="M32 62l22-42q4-8 13-8h1L42 62q-4 8-13 8h-1Z" fill="url(#mint)" stroke="url(#mint)"/>
+    <path d="M56 67l22-42q4-8 13-8h1L66 67q-4 8-13 8h-1Z" fill="url(#apricot)" stroke="url(#apricot)"/>
+  </g>
+</svg>

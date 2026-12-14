@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { brandExecutable } from './windows-branding.mjs';
 
 const projectRoot = path.resolve(process.cwd());
 const electronDistDir = path.join(projectRoot, 'node_modules', 'electron', 'dist');
@@ -101,6 +102,7 @@ async function main() {
     version: JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version,
     main: 'dist-electron/main.cjs',
   };
+  brandExecutable(targetExePath, minimalPkg.version, releaseRoot);
   fs.writeFileSync(
     path.join(appDir, 'package.json'),
     `${JSON.stringify(minimalPkg, null, 2)}\n`,
@@ -111,6 +113,7 @@ async function main() {
 
   const appDistElectron = path.join(appDir, 'dist-electron');
   fs.mkdirSync(appDistElectron, { recursive: true });
+  fs.copyFileSync(path.join(distElectronDir, 'trio.png'), path.join(appDistElectron, 'trio.png'));
   fs.copyFileSync(
     path.join(distElectronDir, 'main.cjs'),
     path.join(appDistElectron, 'main.cjs'),

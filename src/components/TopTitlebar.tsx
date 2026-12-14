@@ -8,7 +8,6 @@ import {
   PanelRight,
   Pause,
   Play,
-  Sparkles,
   Undo2,
 } from 'lucide-react';
 import { getRepoBasename } from '../constants/ui';
@@ -78,9 +77,7 @@ export const TopTitlebar: React.FC<TopTitlebarProps> = ({
         </button>
 
         <div className="flex items-center gap-1.5 text-[12px] font-semibold tracking-tight text-zinc-200">
-          <span className="w-4 h-4 rounded-[5px] bg-white/[0.08] border border-white/[0.1] flex items-center justify-center">
-            <Sparkles className="w-2.5 h-2.5 text-zinc-200" />
-          </span>
+          <img src={new URL('../../resources/trio.svg', import.meta.url).href} width={18} height={18} alt="" />
           <span>Trio</span>
           <span className="hidden sm:inline whitespace-nowrap text-[10px] font-normal text-zinc-500">三重奏</span>
         </div>

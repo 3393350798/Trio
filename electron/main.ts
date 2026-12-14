@@ -145,6 +145,7 @@ function createMainWindow(): BrowserWindow {
   const preloadPath = path.join(__dirname, 'preload.cjs');
 
   const win = new BrowserWindow({
+    icon: createAppIcon(64),
     width: 1460,
     height: 920,
     minWidth: 1120,

@@ -10,33 +10,8 @@ const APP_DISPLAY_NAME = 'Trio';
 const execFileAsync = promisify(execFile);
 
 export function createAppIcon(size: 16 | 64): NativeImage {
-  const pixels = Buffer.alloc(size * size * 4);
-  const scale = size / 16;
-  const border = [0x5b, 0x52, 0x52, 0xff];
-  const core = [0xf5, 0xf4, 0xf4, 0xff];
-  const accent = [0xf8, 0xbd, 0x38, 0xff];
-  const background = [0x1b, 0x16, 0x16, 0xff];
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const col = Math.floor(x / scale);
-      const row = Math.floor(y / scale);
-      const side = col === 0 || col === 15;
-      const edge = row === 0 || row === 15;
-      if (side && edge) continue;
-
-      let color = background;
-      if (side || edge || ((col === 1 || col === 14) && (row === 1 || row === 14))) {
-        color = border;
-      } else if (col >= 7 && col <= 8 && row >= 7 && row <= 8) {
-        color = core;
-      } else if (col >= 5 && col <= 10 && row >= 5 && row <= 10) {
-        color = accent;
-      }
-      pixels.set(color, (y * size + x) * 4);
-    }
-  }
-  return nativeImage.createFromBitmap(pixels, { width: size, height: size });
+  const icon = nativeImage.createFromPath(path.join(__dirname, 'trio.png'));
+  return icon.resize({ width: size, height: size, quality: 'best' });
 }
 
 interface DesktopToastOptions {
