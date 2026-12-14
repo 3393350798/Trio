@@ -11,6 +11,7 @@
   <a href="https://github.com/ZaneLiu114514/Trio/releases/latest"><img src="https://img.shields.io/github/v/release/ZaneLiu114514/Trio?style=flat-square&amp;label=release&amp;color=28a080" alt="最新正式版"></a>
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-3974c5?style=flat-square" alt="Windows x64"></a>
   <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-18-8966c4?style=flat-square" alt="18 套内置工作流"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-non--commercial-8d567a?style=flat-square" alt="限非商业用途"></a>
 </p>
 
 <p align="center">
@@ -26,6 +27,8 @@
 </p>
 
 Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接在对话里提需求就行。遇到跨模块的任务，你可以像在 ComfyUI 里一样拖节点、连线，让前后端在**独立的 Git 工作树**里并行开发，再交给不同模型复核。每个模型节点也可以单独接入本地模型。
+
+**仅限非商业用途。** 本仓库公开源码，允许个人学习、非商业研究、修改和免费分享。未经另行书面授权，禁止用于企业内部生产、付费接单、商业产品和收费服务。详见 [Trio 非商业使用许可协议](./LICENSE)。
 
 ## 下载与安装
 
