@@ -31,14 +31,14 @@ Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接�
 
 [最新正式版](https://github.com/ZaneLiu114514/Trio/releases/latest) 提供两种 Windows x64 包。两者都自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git for Windows](https://git-scm.com/downloads/win)。
 
-| 选择 | 下载 v1.1.1 | 如何启动 |
+| 选择 | 下载 v1.2.0 | 如何启动 |
 | --- | --- | --- |
-| 日常使用 | [EXE 安装版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/Trio-v1.1.1-windows-x64-setup.exe) | 运行安装向导，从开始菜单打开「Trio 三重奏」。 |
-| 免安装 | [ZIP 便携版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/Trio-v1.1.1-windows-x64.zip) | 完整解压到可写的新目录，运行 `Trio/Trio.exe`，保留同目录下的运行文件。 |
+| 日常使用 | [EXE 安装版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/Trio-v1.2.0-windows-x64-setup.exe) | 选择安装位置和快捷方式，完成后可立即启动 Trio。 |
+| 免安装 | [ZIP 便携版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/Trio-v1.2.0-windows-x64.zip) | 完整解压到可写的新目录，运行 `Trio/Trio.exe`，保留同目录下的运行文件。 |
 
-当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
+当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
 
-**从当前源码构建的安装版**：选择新文件夹、空文件夹或已有 Trio 目录后，可以分别勾选桌面和开始菜单快捷方式。首次安装默认只勾选开始菜单，完成时可选择立即启动。自动更新沿用原路径，不会重新创建已删除的快捷方式。上表的 v1.1.1 安装包尚无目录和快捷方式选择页。
+**安装提示**：请选择新文件夹、空文件夹或已有的 Trio 目录。首次安装默认只勾选开始菜单，可另选桌面快捷方式。自动更新沿用原路径，不会重新创建已删除的快捷方式。
 
 > **首次启动**：在左下角「设置 → QQ 手机推送」检查通知。默认开启的「我的手机」推送可能发送任务进度和交付物，不需要时请先关闭并保存。
 
@@ -119,7 +119,7 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 ### Antigravity 免 Python 接入
 
-当前源码支持 [Google 官方 CLI](https://antigravity.google/docs/cli/headless/)，v1.1.1 仍需自行准备 Python SDK。新版在「设置 → 通道与凭据 → Antigravity」中优先检测 `agy.exe`，也可以填写完整路径。
+从 v1.2.0 起可使用 [Google 官方 CLI](https://antigravity.google/docs/cli/headless/)，不必手动安装 Python SDK。「设置 → 通道与凭据 → Antigravity」会优先检测 `agy.exe`，也可以填写完整路径。
 
 1. 没有 CLI 时点「安装 CLI」。Trio 从 Google 下载约 300 MB 的 Windows x64 程序，核对 SHA-512 和 Google 数字签名后放入 `%LOCALAPPDATA%\Trio\tools\antigravity`，不修改系统 PATH。
 2. 点「登录」并在浏览器完成授权，保存设置。模型节点使用「本地 CLI / SDK」通道。可用模型、配额和费用由账号决定，检测到 CLI 不代表已经登录。
