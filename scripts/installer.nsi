@@ -34,6 +34,7 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 Trio 三重奏"
 !define MUI_WELCOMEPAGE_TEXT "Trio 是一款多模型协作的 AI 编程桌面应用。$\r$\n$\r$\n本向导将为当前 Windows 用户安装 Trio ${VERSION}。你可以选择安装位置和需要的快捷方式。$\r$\n$\r$\n如果正在使用 Trio，请先保存工作，然后从系统托盘退出。"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_LICENSEPAGE_TEXT_TOP "Trio 使用 GNU AGPL 第 3 版许可，允许商业使用。请阅读下方条款。"
 !insertmacro MUI_PAGE_LICENSE "${OUT}\Trio\LICENSE-Trio.txt"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE ShowInstallDirectory
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE ValidateInstallDirectory
