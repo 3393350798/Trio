@@ -145,6 +145,7 @@ export interface AiHubApi {
   onToastClicked: (cb: (payload: DesktopToastPayload) => void) => () => void;
   chooseRepo: () => Promise<string | null>;
   probeClis: () => Promise<CliToolStatus[]>;
+  antigravity: (action: 'install' | 'login', useInstalled?: boolean) => Promise<string>;
   listLocalModels: (url: string, key?: string) => Promise<string[]>;
   getBootstrap: () => Promise<BootstrapPayload>;
   getConfig: () => Promise<{ config: AppPersistedConfig; allModels: ModelSpec[] }>;

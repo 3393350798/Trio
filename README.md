@@ -38,6 +38,8 @@ Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接�
 
 当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
 
+从当前源码构建的安装版可在欢迎页后选择新文件夹、空文件夹或已有 Trio 目录，自动更新沿用当前路径。上表的 v1.1.1 安装包还没有目录选择页。
+
 > **首次启动**：在左下角「设置 → QQ 手机推送」检查通知。默认开启的「我的手机」推送可能发送任务进度和交付物，不需要时请先关闭并保存。
 
 ## 快速上手
@@ -115,6 +117,14 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 **本地模型只影响绑定的节点。** 其他节点、终审、工具、命令和通知仍可能联网。Trio 不下载模型权重；只读复核可用纯文本模型，负责改文件的节点需要支持工具调用。详见 [本地模型配置](./WORKFLOWS.md#给节点绑定本地模型)。
 
+### Antigravity 免 Python 接入
+
+当前源码支持 [Google 官方 CLI](https://antigravity.google/docs/cli/headless/)，v1.1.1 仍需自行准备 Python SDK。新版在「设置 → 通道与凭据 → Antigravity」中优先检测 `agy.exe`，也可以填写完整路径。
+
+1. 没有 CLI 时点「安装 CLI」。Trio 从 Google 下载约 300 MB 的 Windows x64 程序，核对 SHA-512 和 Google 数字签名后放入 `%LOCALAPPDATA%\Trio\tools\antigravity`，不修改系统 PATH。
+2. 点「登录」并在浏览器完成授权，保存设置。模型节点使用「本地 CLI / SDK」通道。可用模型、配额和费用由账号决定，检测到 CLI 不代表已经登录。
+3. 自动模式只在未找到 CLI 时尝试已有的 `google-antigravity` Python SDK。也可固定使用其中一种。登录、权限或模型报错时不会在 CLI 与 SDK 之间自动重试。
+
 ## 常见问题
 
 <details>
@@ -162,6 +172,7 @@ npm start
 | `npx tsc --noEmit` | 检查应用和测试的类型 |
 | `npm test` | 运行更新器和编排器测试，包含模拟模型与本机回环测试 |
 | `npm run test:updater` | 检查版本筛选、偏好、下载校验和安装保护 |
+| `npm run test:antigravity` | 检查 CLI 选择、权限、流式协议及下载校验，不调用云端模型 |
 | `npm run test:instance` | 隔离验证窗口隐藏、最小化和多进程启动时的单实例行为 |
 | `npm run build` | 构建前端、Electron 主进程和预加载脚本 |
 | `npm run build:exe` | 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |

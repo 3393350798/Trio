@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
+import { selectAgyCli } from '../antigravity.ts';
+import { runAgyCli } from './agyCliDriver.ts';
 import { UsageTracker } from './usage.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
 
@@ -13,7 +15,9 @@ export async function runAntigravityBridgeDriver(
     return runCustomTemplateCli(ctx);
   }
 
-  const pythonBin = ctx.credentials.pythonPath || 'python';
+  const cli = selectAgyCli(ctx.credentials);
+  if (cli) return runAgyCli(ctx, cli);
+  const pythonBin = ctx.credentials.pythonPath.trim() || 'python';
   const payload = JSON.stringify({
     model: ctx.modelId,
     thinking_level: ctx.thinkingLevel,
@@ -80,12 +84,14 @@ export async function runAntigravityBridgeDriver(
       stderrBuf += d.toString();
     });
 
-    child.stdin.write(payload, 'utf-8');
-    child.stdin.end();
+    child.stdin.on('error', error => {
+      if ((error as NodeJS.ErrnoException).code !== 'EPIPE') reject(error);
+    });
+    child.stdin.end(payload, 'utf-8');
 
     child.on('error', (err) => {
       ctx.signal?.removeEventListener('abort', onAbort);
-      reject(new Error(`启动 Python Antigravity SDK 桥接器失败: ${err.message}`));
+      reject(new Error(`无法启动 Antigravity SDK。可在「设置 → 通道与凭据」安装官方 CLI，无需 Python。${err.message}`));
     });
 
     child.on('close', (code) => {

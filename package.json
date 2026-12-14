@@ -17,7 +17,8 @@
     "dev": "npm run build:electron && concurrently -k \"npm run dev:renderer\" \"wait-on tcp:5179 && cross-env VITE_DEV_SERVER_URL=http://localhost:5179 electron .\"",
     "test:updater": "node --experimental-strip-types --test tests/updater.test.ts",
     "test:instance": "npm run build:electron && electron tests/single-instance.cjs",
-    "test": "npm run test:updater && node --experimental-strip-types tests/e2e-orchestrator.test.ts"
+    "test:antigravity": "node --experimental-strip-types --test tests/antigravity.test.ts",
+    "test": "npm run test:antigravity && npm run test:updater && node --experimental-strip-types tests/e2e-orchestrator.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

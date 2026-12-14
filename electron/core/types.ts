@@ -224,6 +224,8 @@ export interface GlobalCredentials {
   /** 本地 CLI / SDK 路径配置 */
   codexCliPath: string;
   claudeCliPath: string;
+  antigravityMode: 'auto' | 'cli' | 'sdk';
+  agyCliPath: string;
   dshCliPath: string;
   dshArgsTemplate: string;
   pythonPath: string;

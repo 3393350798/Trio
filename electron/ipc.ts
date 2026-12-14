@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { promisify } from 'node:util';
-import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { BrowserWindow, dialog, ipcMain, net, shell } from 'electron';
+import { installAgyCli, probeAntigravity, resolveAgyCli } from './core/antigravity.ts';
 import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
 import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
 import { mcpManager } from './core/mcpManager.ts';
@@ -99,7 +100,7 @@ async function openSandbox(targetPath: string, mode: SandboxOpenMode): Promise<{
 }
 
 export interface CliToolStatus {
-  name: 'git' | 'codex' | 'claude' | 'dsh' | 'python';
+  name: 'git' | 'codex' | 'claude' | 'dsh' | 'antigravity';
   command: string;
   available: boolean;
   version: string;
@@ -182,7 +183,7 @@ export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
       'claude',
       creds.claudeCliPath || 'claude',
       ['--version'],
-      '未检测到 Claude Code CLI，Claude 模型将使用 Antigravity SDK',
+      '未检测到 Claude Code CLI，Claude 模型将尝试 Antigravity',
     ),
     probeSingleCli(
       'dsh',
@@ -190,12 +191,7 @@ export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
       ['--version'],
       '安装 dsh 并加入 PATH 即可即插即用，或将 DeepSeek 节点切为 API 通道',
     ),
-    probeSingleCli(
-      'python',
-      creds.pythonPath || 'python',
-      ['--version'],
-      '用于本地 Antigravity Python SDK 桥接通道',
-    ),
+    probeAntigravity(creds),
   ]);
 }
 
@@ -359,6 +355,31 @@ export function registerIpcHandlers(params: {
   ipcMain.handle('hub:list-local-models', (_event, url: string, key?: string) => listLocalModels(url, key));
   ipcMain.handle('hub:probe-clis', async () => {
     return probeAllClis(db);
+  });
+
+  let agyBusy = false;
+  let installedCli: string | undefined;
+  ipcMain.handle('hub:antigravity', async (event, action: 'install' | 'login', useInstalled?: boolean) => {
+    const contents = getWindow()?.webContents;
+    if (isSmokeTest || !contents || event.sender !== contents || event.senderFrame !== contents.mainFrame) {
+      throw new Error('当前窗口不允许执行此操作。');
+    }
+    if (agyBusy) throw new Error('Antigravity 正在处理上一次操作。');
+    agyBusy = true;
+    try {
+      if (action === 'install') {
+        installedCli = await installAgyCli((url, options) => net.fetch(url, options));
+        return installedCli;
+      }
+      if (action !== 'login') throw new Error('无效的操作。');
+      const cli = useInstalled ? installedCli : resolveAgyCli(db.getConfig().credentials.agyCliPath);
+      if (!cli) throw new Error('未找到 Antigravity CLI，请先安装或保存 CLI 路径。');
+      await execFileAsync(cli, ['login'], { windowsHide: true, timeout: 300_000, cwd: os.homedir() })
+        .catch(() => { throw new Error('未完成登录。请重试，或在终端运行 agy login。'); });
+      return cli;
+    } finally {
+      agyBusy = false;
+    }
   });
 
   ipcMain.handle('hub:get-bootstrap', async () => {

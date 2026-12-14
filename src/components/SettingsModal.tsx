@@ -6,9 +6,11 @@ import {
   AppWindow,
   CheckCircle2,
   Cpu,
+  Download,
   HardDrive,
   KeyRound,
   Loader2,
+  LogIn,
   Plug,
   Plus,
   RefreshCw,
@@ -111,7 +113,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const claudeStatus = cliStatuses.find((status) => status.name === 'claude');
+  const agyStatus = cliStatuses.find(status => status.name === 'antigravity');
+  const [agyBusy, setAgyBusy] = useState<'install' | 'login' | null>(null);
+  const [agyInstalled, setAgyInstalled] = useState('');
+  const [agyMessage, setAgyMessage] = useState('');
   const [creds, setCreds] = useState<GlobalCredentials>({ ...config.credentials });
+  const justInstalled = Boolean(agyInstalled && agyInstalled === creds.agyCliPath);
+  const agyChanged = creds.agyCliPath !== config.credentials.agyCliPath || creds.antigravityMode !== config.credentials.antigravityMode;
+  const setupAgy = async (action: 'install' | 'login') => {
+    setAgyBusy(action);
+    setAgyMessage('');
+    try {
+      const executable = await window.aiHub.antigravity(action, justInstalled);
+      if (action === 'install') {
+        setAgyInstalled(executable);
+        setCreds(current => ({ ...current, agyCliPath: executable, antigravityMode: 'cli' }));
+        setAgyMessage('已通过校验并安装。请登录，然后保存设置。');
+      } else setAgyMessage(agyChanged ? '登录完成，请保存设置。' : '登录完成。');
+    } catch (error) {
+      setAgyMessage(error instanceof Error ? error.message.replace(/^Error invoking remote method .*?: Error: /, '') : '操作失败');
+    } finally {
+      setAgyBusy(null);
+    }
+  };
   const [customModels, setCustomModels] = useState<ModelSpec[]>([...config.customModels]);
   const [wakeShortcut, setWakeShortcut] = useState(config.globalWakeShortcut ?? 'Alt+Shift+Space');
   const [remoteCommand, setRemoteCommand] = useState('');
@@ -574,22 +598,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                     {claudeStatus && (
                       <span className="block mt-1 text-zinc-500" title={claudeStatus.resolvedPath || claudeStatus.hint}>
-                        {claudeStatus.available ? claudeStatus.version : '未检测到 · 自动使用 Antigravity SDK'}
+                        {claudeStatus.available ? claudeStatus.version : '未检测到 · 将尝试 Antigravity'}
                       </span>
                     )}
                   </label>
 
-                  <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      Python 路径（Antigravity SDK 桥接器）
-                    </label>
-                    <input
-                      type="text"
-                      value={creds.pythonPath}
-                      onChange={(e) => updateCred('pythonPath', e.target.value)}
-                      placeholder="python"
-                      className={INPUT_CLS}
-                    />
+                  <div className="md:col-span-2 space-y-2 border-y border-white/[0.07] py-3 text-[11px] text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="text-zinc-200">Antigravity</strong>
+                      <select aria-label="Antigravity 通道" value={creds.antigravityMode} disabled={!!agyBusy}
+                        onChange={event => { updateCred('antigravityMode', event.target.value as GlobalCredentials['antigravityMode']); setAgyMessage(''); }}
+                        className="bg-zinc-900 border border-white/10 rounded-md px-2 py-1 text-zinc-200">
+                        <option value="auto">自动 · 优先 CLI</option>
+                        <option value="cli">仅 CLI</option>
+                        <option value="sdk">仅 Python SDK</option>
+                      </select>
+                      <span title={agyStatus?.resolvedPath}>{agyChanged ? '待保存' : agyStatus?.available ? agyStatus.version : agyStatus?.hint}</span>
+                    </div>
+                    {creds.antigravityMode !== 'sdk' && <div className="flex items-center gap-2 flex-wrap">
+                      <input aria-label="Antigravity CLI 路径" value={creds.agyCliPath} disabled={!!agyBusy}
+                        placeholder="自动检测 agy.exe" className={INPUT_CLS + ' min-w-40 flex-1'}
+                        onChange={event => { updateCred('agyCliPath', event.target.value); setAgyMessage(''); }} />
+                      <button type="button" disabled={!!agyBusy} onClick={() => void setupAgy('install')}
+                        title="从 Google 下载并校验 Windows x64 CLI，约 300 MB"
+                        className="inline-flex items-center gap-1.5 text-violet-200 bg-violet-500/10 hover:bg-violet-500/20 px-2.5 py-1.5 rounded-md disabled:opacity-50">
+                        {agyBusy === 'install' ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                        {agyBusy === 'install' ? '下载并校验中' : '安装 CLI'}
+                      </button>
+                      <button type="button" disabled={!!agyBusy || (!justInstalled && creds.agyCliPath !== config.credentials.agyCliPath)}
+                        onClick={() => void setupAgy('login')} title="使用官方 CLI 登录 Google 账号"
+                        className="inline-flex items-center gap-1.5 text-zinc-200 bg-white/5 hover:bg-white/10 px-2.5 py-1.5 rounded-md disabled:opacity-50">
+                        {agyBusy === 'login' ? <Loader2 size={13} className="animate-spin" /> : <LogIn size={13} />}
+                        {agyBusy === 'login' ? '等待浏览器登录' : '登录'}
+                      </button>
+                    </div>}
+                    {creds.antigravityMode !== 'cli' && <label className="flex items-center gap-2">
+                      <span className="shrink-0">{creds.antigravityMode === 'auto' ? '备用 Python 路径' : 'Python 路径'}</span>
+                      <input value={creds.pythonPath} onChange={event => updateCred('pythonPath', event.target.value)}
+                        placeholder="python" className={INPUT_CLS} />
+                    </label>}
+                    {agyMessage && <p role="status" className="break-words text-zinc-300">{agyMessage}</p>}
                   </div>
 
                   <div>
@@ -1576,7 +1624,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <option value="codex_cli">codex_cli</option>
                     <option value="claude_cli">claude_cli</option>
                     <option value="dsh_cli">dsh_cli</option>
-                    <option value="antigravity_sdk">antigravity_sdk</option>
+                    <option value="antigravity_sdk">Antigravity CLI / SDK</option>
                     <option value="custom_cli">custom_cli</option>
                   </select>
                   <select

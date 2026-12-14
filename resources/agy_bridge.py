@@ -39,7 +39,8 @@ async def run_agent(req: dict) -> None:
             "type": "error",
             "message": (
                 "未检测到 google-antigravity Python SDK。"
-                "请执行 `pip install google-antigravity` 安装，或在节点配置中切换至 API 通道 / 自定义 CLI 通道。"
+                "可在「设置 → 通道与凭据」安装并登录官方 Antigravity CLI，无需 Python。"
+                "如需继续使用 SDK，请在指定的 Python 环境执行 `python -m pip install google-antigravity`。"
                 f" ({exc})"
             ),
         })

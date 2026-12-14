@@ -2864,7 +2864,7 @@ async function testClaudeCliAndSdkFallback(): Promise<void> {
       'const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"));',
       'console.log(JSON.stringify({ type: "done", final_text: JSON.stringify(payload) }));',
     ].join('\n'));
-    db.saveConfig({ credentials: { ...DEFAULT_CREDENTIALS, claudeCliPath: shim, pythonPath: process.execPath } });
+    db.saveConfig({ credentials: { ...DEFAULT_CREDENTIALS, claudeCliPath: shim, pythonPath: process.execPath, antigravityMode: 'sdk' } });
     const opts = {
       db, agyBridgeScriptPath: bridge,
       slotId: 'reviewer_claude' as const, binding: createDefaultRoleBindings('cli_sdk').reviewer_claude,

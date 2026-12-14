@@ -117,7 +117,7 @@ export const BUILTIN_MODELS: ModelSpec[] = [
     preferredCliDriver: 'claude_cli',
     preferredApiProtocol: 'anthropic_native',
     defaultThinking: 'high',
-    description: '工程与安全评审模型，支持 Claude Code CLI、Antigravity SDK、Anthropic Messages API 和兼容中转',
+    description: '工程与安全评审模型，支持 Claude Code CLI、Antigravity CLI / SDK、Anthropic Messages API 和兼容中转',
   },
   {
     id: 'claude-sonnet-5-5',
@@ -129,7 +129,7 @@ export const BUILTIN_MODELS: ModelSpec[] = [
     preferredCliDriver: 'claude_cli',
     preferredApiProtocol: 'anthropic_native',
     defaultThinking: 'high',
-    description: '高速编码模型，支持 Claude Code CLI、Antigravity SDK、Anthropic Messages API 和兼容中转',
+    description: '高速编码模型，支持 Claude Code CLI、Antigravity CLI / SDK、Anthropic Messages API 和兼容中转',
   },
 ];
 
@@ -259,6 +259,8 @@ export const DEFAULT_CREDENTIALS: GlobalCredentials = {
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
   anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com/v1',
   claudeCliPath: 'claude',
+  antigravityMode: 'auto',
+  agyCliPath: '',
   codexCliPath: 'codex',
   dshCliPath: 'dsh',
   dshArgsTemplate: '',

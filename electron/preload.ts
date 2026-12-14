@@ -45,6 +45,7 @@ const api = {
   },
   chooseRepo: (): Promise<string | null> => ipcRenderer.invoke('hub:choose-repo'),
   probeClis: () => ipcRenderer.invoke('hub:probe-clis'),
+  antigravity: (action: 'install' | 'login', useInstalled?: boolean) => ipcRenderer.invoke('hub:antigravity', action, useInstalled),
   listLocalModels: (url: string, key?: string) => ipcRenderer.invoke('hub:list-local-models', url, key),
   getBootstrap: () => ipcRenderer.invoke('hub:get-bootstrap'),
   getConfig: () => ipcRenderer.invoke('hub:get-config'),

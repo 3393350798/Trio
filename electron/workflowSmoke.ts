@@ -49,6 +49,17 @@ export function workflowSmokeScript(): string {
       !settings().innerText.includes('7 节点模型编排矩阵'), 'legacy settings present');
     check(settings().querySelector('[data-settings-tab="channels"][aria-pressed="true"]') &&
       settings().innerText.includes('本地 CLI / SDK 路径'), 'channels tab is not the default');
+    const agyMode = settings().querySelector('select[aria-label="Antigravity 通道"]');
+    const agyPath = () => settings().querySelector('input[aria-label="Antigravity CLI 路径"]');
+    const pythonPath = () => settings().querySelector('input[placeholder="python"]');
+    check(agyMode?.value === 'auto' && agyPath() && pythonPath() && typeof window.aiHub.antigravity === 'function', 'missing Antigravity setup');
+    for (const mode of ['sdk', 'cli', 'auto']) {
+      agyMode.value = mode;
+      agyMode.dispatchEvent(new Event('change', { bubbles: true }));
+      await wait(() => !!agyPath() === (mode !== 'sdk') && !!pythonPath() === (mode !== 'cli') &&
+        settings().innerText.includes('安装 CLI') === (mode !== 'sdk') &&
+        !!settings().querySelector('[title="使用官方 CLI 登录 Google 账号"]') === (mode !== 'sdk'), 'wrong Antigravity fields: ' + mode);
+    }
     click('[data-settings-tab="qq_push"]', settings());
     await wait(() => settings()?.innerText.includes('启用任务通知与 QQ「我的手机」推送'), 'QQ settings did not render');
     click('[data-settings-tab="mcp"]', settings());
