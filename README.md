@@ -1,72 +1,178 @@
-# Trio 三重奏
+<h1 align="center">
+  <img src="./docs/images/trio.svg" width="42" alt=""> Trio 三重奏
+</h1>
 
-**你的 AI 研发团队，由你编排。**
+<p align="center">
+  <strong>你的 AI 研发团队，由你编排。</strong><br>
+  Gemini 拆任务，Codex 写后端，Claude 写前端。谁来复核、何时返工，都能在画布上安排。
+</p>
 
-Trio 是一款可视化 AI 编程工具。你可以在画布上连接规划、编码、复核和验证节点，为每一步选择云端或本地模型。
+<p align="center">
+  <a href="https://github.com/ZaneLiu114514/Trio/releases/latest"><img src="https://img.shields.io/github/v/release/ZaneLiu114514/Trio?style=flat-square&amp;label=release&amp;color=28a080" alt="最新正式版"></a>
+  <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-3974c5?style=flat-square" alt="Windows x64"></a>
+  <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-18-8966c4?style=flat-square" alt="18 套内置工作流"></a>
+</p>
 
-[下载 Windows 版](https://github.com/3393350798/Trio/releases/latest) · [工作流快速上手](./WORKFLOWS.md) · [自动化测试](./tests/)
+<p align="center">
+  <a href="#下载与安装"><strong>下载客户端</strong></a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#接入自己的模型">接入模型</a> ·
+  <a href="./WORKFLOWS.md">工作流手册</a>
+</p>
 
-## Windows 快速开始
+<p align="center">
+  <img src="./docs/images/canvas.png" width="100%" alt="Trio 工作流画布：前后端并行开发，两位审查员分别检查删除冲突和重复提交，最后由人确认合并">
+  <br><sub>实机截图，模型响应为模拟 · <a href="./docs/examples/whiteboard.trio.json">获取白板工作流</a></sub>
+</p>
 
-在 [最新正式版](https://github.com/3393350798/Trio/releases/latest) 的 Assets 中选一个 Windows x64 包。两种方式都自带运行环境，使用 Git 工作树需要另装 Git。
+Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接在对话里提需求就行。遇到跨模块的任务，你可以像在 ComfyUI 里一样拖节点、连线，让前后端在**独立的 Git 工作树**里并行开发，再交给不同模型复核。每个模型节点也可以单独接入本地模型。
 
-| 包 | 使用方式 |
+## 下载与安装
+
+[最新正式版](https://github.com/ZaneLiu114514/Trio/releases/latest) 提供两种 Windows x64 包。两者都自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git for Windows](https://git-scm.com/downloads/win)。
+
+| 选择 | 下载 v1.1.1 | 如何启动 |
+| --- | --- | --- |
+| 日常使用 | [EXE 安装版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/Trio-v1.1.1-windows-x64-setup.exe) | 运行安装向导，从开始菜单打开「Trio 三重奏」。 |
+| 免安装 | [ZIP 便携版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/Trio-v1.1.1-windows-x64.zip) | 完整解压到可写的新目录，运行 `Trio/Trio.exe`，保留同目录下的运行文件。 |
+
+当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.1.1/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
+
+> **首次启动**：在左下角「设置 → QQ 手机推送」检查通知。默认开启的「我的手机」推送可能发送任务进度和交付物，不需要时请先关闭并保存。
+
+## 快速上手
+
+**试一试：断网时你移动了一张黄便签，又新建了一张绿便签。同事在另一端删掉了黄便签。重连后，白板上应该剩下什么？**
+
+用 [白板演练工作流](./docs/examples/whiteboard.trio.json) 体验一次分工与复核。所有模型节点都设为「零配额演练」，无需 API Key。只想看图的话，完成第 2 步即可。
+
+1. **导入示例**：打开上面的 JSON，复制全文。在新对话输入框下方点「智能路由」或「节点工作流」→「导入工作流」，粘贴后点「导入粘贴内容」。也可以直接选择下载好的 `.trio.json` 文件。
+2. **看分工**：再次打开工作流菜单，点「设计 / 编辑节点工作流」。图中有 8 个节点、11 条连线。两个开发节点分别处理同步服务和离线队列，两个审查节点分别检查删除冲突和重复提交。
+3. **选仓库**：在画布底部点文件夹图标，选择一个已有提交、没有未提交改动的测试 Git 仓库。确认模型节点均显示「演练」。
+4. **启动演练**：在画布底部输入这条需求，点击「按当前画布启动运行」。
+
+```text
+给多人白板加上离线编辑和重连同步，前后端分别实现。已删除的便签不能复活，离线新增的便签不能丢，重复提交只写一次。
+```
+
+**验收目标：只剩一张绿便签。** 即便客户端把新增操作发送了两次，服务端也只应写入一次。
+
+**演练时看什么？** 跟踪节点状态和复核意见，最后在「待合并」查看差异即可。演练会在 Git 工作树里写入模拟文件，不会生成可用的白板。此图没有配置终端测试，也不会自动合并。换成真实模型前，请按项目调整 `frontend/`、`backend/` 写入范围，并补上重连测试。
+
+<details>
+<summary><strong>没有测试仓库？用 PowerShell 建一个</strong></summary>
+
+在你希望存放示例的目录下执行以下命令，然后在 Trio 中选择新建的 `trio-whiteboard` 文件夹。请使用一个尚不存在的文件夹名。
+
+```powershell
+New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-Object {
+    git -C $_.FullName init
+    git -C $_.FullName -c user.name="Trio Demo" -c user.email="demo@example.invalid" commit --allow-empty -m "chore(demo): 初始化白板演练仓库"
+}
+```
+
+这两项 Git 身份设置只对本次空提交生效，不会更改你的全局配置。
+
+</details>
+
+## 工作流怎么选
+
+| 你想做什么 | 从哪里开始 |
 | --- | --- |
-| `Trio-v版本号-windows-x64-setup.exe` | 运行安装向导，安装到当前用户的程序目录。从开始菜单打开「Trio 三重奏」，可在 Windows 设置中卸载。 |
-| `Trio-v版本号-windows-x64.zip` | 完整解压到可写的新目录，打开 `Trio/Trio.exe`。保留同目录的 `resources/`、`locales/` 和 DLL。 |
+| 改一处样式或修一个小问题 | 用「智能路由」。输入需求后，发送前就能看到推荐流程、选择理由和预计最低调用次数。 |
+| 让前后端同时开工 | 在「工作流库」中复制编辑「前后端协作」。两个编码节点分别在独立的 Git 工作树里修改代码，合流后再联调。 |
+| 让不同模型各查一件事 | 在画布中点节点 →「编辑节点详细参数」，设置模型、审查重点和提示词。意见汇总后，按流程返工或交给人裁决。 |
+| 测试没跑就暂停交付 | 在终端校验节点填写项目自己的测试命令，在交付节点打开「缺少验证时暂停交付」。时间线区分通过、失败、未执行和人工豁免。 |
+| 把流程发给队友 | 点「一键导出分享」，复制分享码或导出 `.trio.json`。只想分享一个节点，可以单独导出 `.trio-node.json`。 |
 
-当前程序未做 Windows 代码签名。可以用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 `SHA256SUMS.txt` 比对。GitHub 自动生成的 Source code 压缩包仅含源码。
+<details>
+<summary><strong>看实机：输入一句需求，Trio 如何选择流程？</strong></summary>
 
-第一次使用请检查通知渠道。默认开启 QQ 桌面通知并指向「我的手机」，不需要时请关闭。选择一个测试用 Git 仓库，在工作流菜单中选择「零配额演练」，体验任务分配与复核。演练模拟模型输出，仍应检查工作目录、终端命令和外部集成。
+<p align="center"><img src="./docs/images/route.png" width="720" alt="输入白板需求后，智能路由根据前后端联动推荐双审，并显示预计最低调用次数和固定当前流程按钮"></p>
 
-真实任务需自行配置对应的 CLI、SDK、API 或本机推理服务。模型名称和可用性取决于你的服务配置。请勿将密钥、聊天记录或私有代码提交到仓库。仅为某个节点选择本地模型，不代表整个工作流离线。
+当前版本用本地规则判断，不会为分类额外调用模型。调用次数是估计下限，不含重试等额外开销。点击「固定当前流程」可转为手动编辑。已启动的任务会沿用原图，需要重新选择时请新建对话。
 
-## 更新 Trio
+</details>
 
-使用 v1.0.0 的用户请先从托盘完全退出，手动下载新版安装程序或将新版 ZIP 解压到新文件夹。两种版本共用原有的本机用户配置和工作树，卸载时保留这些数据。
+<details>
+<summary><strong>看实机：6 套场景模板和 12 套分级流程</strong></summary>
 
-从 v1.1.1 开始，同一用户配置下只运行一个 Trio。再次打开快捷方式会唤回原窗口，包括最小化和隐藏在托盘中的窗口。升级前如果已打开多份旧版，请先保存工作并退出多余的实例。
+<p align="center"><img src="./docs/images/templates.png" width="720" alt="工作流库的场景模板：轻改、前后端协作、论文算法复现、嵌入式固件、跨模块重构、回归测试与修复"></p>
 
-从 v1.1.0 开始，Windows x64 客户端默认在启动 15 秒后及每 6 小时匿名检查一次 GitHub 最新正式版。在「Trio 设置 → 系统与自定义模型 → 应用更新」可关闭自动检查、手动检查或查看发布说明。
+点「使用」直接切换，或点「复制编辑」调整节点和连线。保存后可以在「我的工作流」中找到。分享前请检查提示词、路径和命令有无私有信息。导入后先检查节点权限和模型，再决定是否信任外部命令。
 
-发现新版时，点击「下载更新」。安装版和便携版都会下载同一个更新程序，校验文件大小和 SHA-256。选择「更新并重启」并确认后，Trio 在任务空闲时退出并原地更新。便携版继续保留便携模式，不创建快捷方式和卸载项。更新前请保存未提交的输入。网络不可用时可稍后重试，也可手动下载。
+</details>
 
-## 从源码启动
+## 接入自己的模型
 
-以下命令使用 Windows、Git、Node.js 24 和 npm，首次安装会下载 Electron 运行时。
+你可以只接入一个模型，也可以让不同节点使用不同服务。截图中的模型名称仅用于演练，实际可用的模型和费用取决于你的配置。
+
+| 方式 | 设置入口 | 准备工作 |
+| --- | --- | --- |
+| 本地 CLI / SDK | Trio 设置 → 通道与凭据 | 安装并登录所用工具，确认 Trio 可以找到它。 |
+| API 直连 | Trio 设置 → 通道与凭据 | 填写对应服务的地址和密钥，在工作流菜单切到「API 直连」。 |
+| 本地模型 | Trio 设置 → 系统与自定义模型 → 本地模型 | 先启动 Ollama、LM Studio 或兼容服务，读取列表并添加模型。保存后在画布中将目标节点切到「本地 · 模型名」。 |
+
+**本地模型只影响绑定的节点。** 其他节点、终审、工具、命令和通知仍可能联网。Trio 不下载模型权重；只读复核可用纯文本模型，负责改文件的节点需要支持工具调用。详见 [本地模型配置](./WORKFLOWS.md#给节点绑定本地模型)。
+
+## 常见问题
+
+<details>
+<summary><strong>为什么显示「待合并」，测试却是「未执行」？</strong></summary>
+
+「待合并」表示有改动等你检查。只有命令实际运行且返回成功，终端验证才会显示「通过」。空命令或尚未确认信任的导入命令不算通过。合并前请查看差异和测试输出，确认用例覆盖了需求。详见 [看懂验收结果](./WORKFLOWS.md#看懂验收结果)。
+
+</details>
+
+<details>
+<summary><strong>如何更新？便携版会变成安装版吗？</strong></summary>
+
+从 v1.1.0 起，Windows x64 客户端默认在启动 15 秒后、之后每 6 小时匿名检查 GitHub 正式版。在「Trio 设置 → 系统与自定义模型 → 应用更新」可关闭自动检查、手动检查或查看发布说明。
+
+两种版本都通过「下载更新」获取更新程序并校验大小和 SHA-256。保存工作后，点「更新并重启」并确认，Trio 会在任务空闲时退出并原地更新。便携版保持便携模式，不创建快捷方式和卸载项。
+
+v1.0.0 用户请先从托盘完全退出，再手动安装新版或解压到新文件夹。两种版本共用本机配置和工作树，卸载时保留这些数据。
+
+</details>
+
+<details>
+<summary><strong>再次打开 Trio，为什么没有新窗口？</strong></summary>
+
+从 v1.1.1 起，同一用户配置只运行一个实例。再次启动会恢复最小化或隐藏在托盘中的窗口。升级前若已打开多份旧版，请先保存工作并退出多余的实例。
+
+</details>
+
+## 从源码运行
+
+在 Windows 上准备 Git、Node.js 24 和 npm。首次安装依赖时会下载 Electron 运行时。
 
 ```sh
-git clone https://github.com/3393350798/Trio.git
+git clone https://github.com/ZaneLiu114514/Trio.git
 cd Trio
 npm ci
 npm start
 ```
 
-## 工作流示例
-
-> 给订单页新增 CSV 导出，前后端都要改。
-
-Trio 根据需求推荐并行开发流程。你可以在画布上拖线分配前后端任务，把架构复核交给本地模型。两个开发节点分别在独立的 Git 工作树中修改页面和接口。
-
-比如，可以配置一条测试，检查没有订单时导出的 CSV 是否仍包含表头。测试失败时，根据流程设置返工或等待人工判断。未执行的验证不会记为通过。
-
-可以从 18 套内置工作流中挑选模板，编辑节点并导出 `.trio.json` 或分享码。导入他人的模板后，请先检查命令、模型和权限，再决定是否运行。
-
-## 开发与验证
-
-在仓库根目录执行以下命令。
+<details>
+<summary><strong>开发、测试与 Windows 打包命令</strong></summary>
 
 | 命令 | 用途 |
 | --- | --- |
 | `npm run dev` | 启动 Vite 和 Electron 开发环境 |
 | `npx tsc --noEmit` | 检查应用和测试的类型 |
-| `npm test` | 运行更新器及编排器测试，包含模拟模型与本机回环测试 |
-| `npm run test:updater` | 单独测试版本筛选、偏好、下载校验与安装保护 |
-| `npm run test:instance` | 使用隔离配置验证窗口隐藏、最小化和同时启动多个进程时的单实例行为 |
+| `npm test` | 运行更新器和编排器测试，包含模拟模型与本机回环测试 |
+| `npm run test:updater` | 检查版本筛选、偏好、下载校验和安装保护 |
+| `npm run test:instance` | 隔离验证窗口隐藏、最小化和多进程启动时的单实例行为 |
 | `npm run build` | 构建前端、Electron 主进程和预加载脚本 |
-| `npm run build:exe` | 在 Windows 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |
-| `npm run build:release` | 在 Windows x64 生成安装程序、便携 ZIP、`latest.json` 和 `SHA256SUMS.txt` |
+| `npm run build:exe` | 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |
+| `npm run build:release` | 生成 Windows x64 安装程序、便携 ZIP、`latest.json` 和 `SHA256SUMS.txt` |
 
-打包需要 NSIS 3 Unicode，可将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。将 `package.json` 和锁文件中的版本同步为 `x.y.z`，可通过 `TRIO_RELEASE_NOTES` 设置应用显示的更新摘要。将四个发行文件一起上传到与版本一致的 `vx.y.z` 正式 Release。客户端只接受此仓库对应版本的 Windows x64 安装程序，先查询 `latest.json`，失败后尝试 GitHub Releases API。
+打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。同步 `package.json` 和锁文件的版本号，可用 `TRIO_RELEASE_NOTES` 设置更新摘要。把四个发行文件一起上传到同版本的 `vx.y.z` 正式 Release。客户端先查询 `latest.json`，失败时尝试 GitHub Releases API。
 
-界面位于 [`src/`](./src/)，工作流引擎和模型驱动位于 [`electron/core/`](./electron/core/)。[构建脚本](./scripts/)和[桥接资源](./resources/)随源码提供。
+项目结构：[界面](./src/) · [工作流引擎与模型驱动](./electron/core/) · [自动化测试](./tests/) · [构建脚本](./scripts/) · [桥接资源](./resources/)
+
+</details>
+
+## 反馈问题
+
+欢迎在 [GitHub Issues](https://github.com/ZaneLiu114514/Trio/issues) 分享工作流或报告问题。请附上 Trio 版本、Windows 版本、使用的执行通道和复现步骤。提交前请移除密钥、私人对话、仓库路径和私有代码。

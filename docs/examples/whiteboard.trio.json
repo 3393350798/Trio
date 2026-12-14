@@ -1,0 +1,226 @@
+{
+  "format": "trio.workflow.v1",
+  "name": "多人白板 · 断网重连",
+  "description": "零配额演练：拆分前后端任务，分别复核删除冲突与重复提交。使用内置模拟输出，不执行终端验证，不自动合并。",
+  "exportedAt": "2026-12-14T13:45:52.159Z",
+  "nodeCount": 8,
+  "edgeCount": 11,
+  "graph": {
+    "id": "whiteboard-reconnect",
+    "name": "多人白板 · 断网重连",
+    "description": "零配额演练：拆分前后端任务，分别复核删除冲突与重复提交。使用内置模拟输出，不执行终端验证，不自动合并。",
+    "nodes": [
+      {
+        "id": "task",
+        "kind": "task_input",
+        "title": "白板断网重连",
+        "x": 0,
+        "y": 49,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {}
+      },
+      {
+        "id": "lead",
+        "kind": "commander",
+        "title": "拆分前后端任务",
+        "x": 0,
+        "y": 214,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "neon",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "先确定便签与操作的标识，再将同步服务分配给 sol，离线队列分配给 opus。",
+          "maxSteps": 4
+        }
+      },
+      {
+        "id": "sol",
+        "kind": "coder",
+        "title": "后端 · 同步服务",
+        "x": 363,
+        "y": 82,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "sol",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "只修改 backend/。重放离线操作时保留删除结果，同一操作编号只处理一次。",
+          "allowedWritePrefixes": [
+            "backend"
+          ],
+          "isolatedWorktree": true
+        }
+      },
+      {
+        "id": "opus",
+        "kind": "coder",
+        "title": "前端 · 离线队列",
+        "x": 363,
+        "y": 311,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "claude-opus-5-5",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "只修改 frontend/。保存离线新增的便签，重试时沿用原操作编号。",
+          "allowedWritePrefixes": [
+            "frontend"
+          ],
+          "isolatedWorktree": true
+        }
+      },
+      {
+        "id": "deletion",
+        "kind": "custom_agent",
+        "title": "复核 · 删除冲突",
+        "x": 744,
+        "y": 0,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "fable",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "检查重连后远端已删除的便签是否复活，以及本地新增的便签是否丢失。",
+          "executionRole": "reviewer",
+          "accentColor": "verdict",
+          "customInputs": [
+            "workspace"
+          ],
+          "auditFocus": "custom"
+        }
+      },
+      {
+        "id": "duplicate",
+        "kind": "reviewer",
+        "title": "复核 · 重复提交",
+        "x": 744,
+        "y": 301,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "astra",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "检查一条新增操作在网络重试后提交两次是否只写入一次。",
+          "auditFocus": "algorithm"
+        }
+      },
+      {
+        "id": "gate",
+        "kind": "code_consensus_gate",
+        "title": "汇总意见与返工",
+        "x": 1114,
+        "y": 82,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "strictMajorBlock": true,
+          "enableCrossRebuttal": false,
+          "maxReworkLoops": 3
+        }
+      },
+      {
+        "id": "delivery",
+        "kind": "delivery_output",
+        "title": "人工确认合并",
+        "x": 1114,
+        "y": 328,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "enableFinalAudit": false,
+          "finalAuditorModelSpecId": "astra",
+          "finalAuditorChannel": "dry_run_sim",
+          "finalAuditorThinking": "max",
+          "autoMergeOnPass": false,
+          "requireVerification": false
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "task-lead",
+        "source": "task",
+        "sourcePort": "task",
+        "target": "lead",
+        "targetPort": "task"
+      },
+      {
+        "id": "lead-sol",
+        "source": "lead",
+        "sourcePort": "directive",
+        "target": "sol",
+        "targetPort": "directive"
+      },
+      {
+        "id": "lead-opus",
+        "source": "lead",
+        "sourcePort": "directive",
+        "target": "opus",
+        "targetPort": "directive"
+      },
+      {
+        "id": "sol-deletion",
+        "source": "sol",
+        "sourcePort": "workspace",
+        "target": "deletion",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "sol-duplicate",
+        "source": "sol",
+        "sourcePort": "workspace",
+        "target": "duplicate",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "opus-deletion",
+        "source": "opus",
+        "sourcePort": "workspace",
+        "target": "deletion",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "opus-duplicate",
+        "source": "opus",
+        "sourcePort": "workspace",
+        "target": "duplicate",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "sol-gate",
+        "source": "sol",
+        "sourcePort": "workspace",
+        "target": "gate",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "deletion-gate",
+        "source": "deletion",
+        "sourcePort": "verdict",
+        "target": "gate",
+        "targetPort": "verdicts"
+      },
+      {
+        "id": "duplicate-gate",
+        "source": "duplicate",
+        "sourcePort": "verdict",
+        "target": "gate",
+        "targetPort": "verdicts"
+      },
+      {
+        "id": "gate-delivery",
+        "source": "gate",
+        "sourcePort": "workspace",
+        "target": "delivery",
+        "targetPort": "workspace"
+      }
+    ]
+  }
+}
