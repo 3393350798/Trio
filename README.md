@@ -10,6 +10,8 @@
 <p align="center">
   <a href="https://github.com/ZaneLiu114514/Trio/releases/latest"><img src="https://img.shields.io/github/v/release/ZaneLiu114514/Trio?style=flat-square&amp;label=release&amp;color=28a080" alt="最新正式版"></a>
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-3974c5?style=flat-square" alt="Windows x64"></a>
+  <a href="#下载与安装"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon-494e59?style=flat-square" alt="macOS Apple Silicon"></a>
+  <a href="#下载与安装"><img src="https://img.shields.io/badge/Linux-x64-b46824?style=flat-square" alt="Linux x64"></a>
   <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-18-8966c4?style=flat-square" alt="18 套内置工作流"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-8d567a?style=flat-square" alt="AGPL-3.0-only"></a>
   <a href="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml"><img src="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml/badge.svg" alt="桌面端构建与测试"></a>
@@ -33,16 +35,17 @@ Trio 采用 [GNU AGPL 第 3 版](./LICENSE)（`AGPL-3.0-only`），**允许商�
 
 ## 下载与安装
 
-[最新正式版](https://github.com/ZaneLiu114514/Trio/releases/latest) 的下载以发布页实际附件为准。下列 v1.2.0 Windows x64 包自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git for Windows](https://git-scm.com/downloads/win)。其他系统可参考[跨平台构建说明](#跨平台构建)。
+[Trio v1.3.0 正式版](https://github.com/ZaneLiu114514/Trio/releases/tag/v1.3.0) 支持 Windows、macOS 和 Linux。桌面版自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git](https://git-scm.com/downloads)。
 
-| 选择 | 下载 v1.2.0 | 如何启动 |
+| 系统 | 下载 v1.3.0 | 如何启动 |
 | --- | --- | --- |
-| 日常使用 | [EXE 安装版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/Trio-v1.2.0-windows-x64-setup.exe) | 选择安装位置和快捷方式，完成后可立即启动 Trio。 |
-| 免安装 | [ZIP 便携版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/Trio-v1.2.0-windows-x64.zip) | 完整解压到可写的新目录，运行 `Trio/Trio.exe`，保留同目录下的运行文件。 |
+| Windows x64 | [EXE 安装版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-windows-x64-setup.exe) · [ZIP 便携版](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-windows-x64.zip) | 推荐 EXE。便携版请完整解压到可写的新目录，运行 `Trio/Trio.exe`。 |
+| macOS · Apple Silicon | [DMG](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-macos-arm64.dmg) · [ZIP](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-macos-arm64.zip) | 打开 DMG 或解压 ZIP，将 Trio 拖入「应用程序」。不提供 Intel 版。 |
+| Linux x64 | [DEB](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-linux-x64.deb) · [AppImage](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-linux-x64.AppImage) | Debian / Ubuntu 推荐安装 DEB。AppImage 需先赋予执行权限。 |
 
-当前 Windows 程序未做数字签名。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件路径` 与同一版本的 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.2.0/SHA256SUMS.txt) 比对。GitHub 自动生成的 **Source code** 压缩包只含源码。
+**下载校验**：Windows 版未做代码签名，macOS 版仅有临时签名，未经 Apple Developer ID 签名和公证，系统可能提示或阻止打开。请核对 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/SHA256SUMS.txt)：Windows 用 `Get-FileHash -Algorithm SHA256 文件路径`，macOS 用 `shasum -a 256 文件路径`，Linux 用 `sha256sum 文件路径`。GitHub 自动生成的 **Source code** 压缩包只含源码。
 
-**安装提示**：请选择新文件夹、空文件夹或已有的 Trio 目录。首次安装默认只勾选开始菜单，可另选桌面快捷方式。自动更新沿用原路径，不会重新创建已删除的快捷方式。
+**Windows 安装提示**：请选择新文件夹、空文件夹或已有的 Trio 目录。首次安装默认只勾选开始菜单，可另选桌面快捷方式。自动更新沿用原路径，不会重新创建已删除的快捷方式。
 
 > **首次启动**：在左下角「设置 → QQ 手机推送」检查通知。默认开启的「我的手机」推送可能发送任务进度和交付物，不需要时请先关闭并保存。
 
@@ -123,7 +126,7 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 ### Antigravity 免 Python 接入
 
-从 v1.2.0 起可使用 [Google 官方 CLI](https://antigravity.google/docs/cli/headless/)，不必手动安装 Python SDK。「设置 → 通道与凭据 → Antigravity」会优先检测 `agy.exe`，也可以填写完整路径。
+从 v1.2.0 起可使用 [Google 官方 CLI](https://antigravity.google/docs/cli/headless/)，不必手动安装 Python SDK。Windows x64 可按下面的步骤在应用内安装；macOS 和 Linux 请先自行安装 `agy`，再在「设置 → 通道与凭据 → Antigravity」检测或填写完整路径。
 
 1. 没有 CLI 时点「安装 CLI」。Trio 从 Google 下载约 300 MB 的 Windows x64 程序，核对 SHA-512 和 Google 数字签名后放入 `%LOCALAPPDATA%\Trio\tools\antigravity`，不修改系统 PATH。
 2. 点「登录」并在浏览器完成授权，保存设置。模型节点使用「本地 CLI / SDK」通道。可用模型、配额和费用由账号决定，检测到 CLI 不代表已经登录。
@@ -143,7 +146,9 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 从 v1.1.0 起，Windows x64 客户端默认在启动 15 秒后、之后每 6 小时匿名检查 GitHub 正式版。在「Trio 设置 → 系统与自定义模型 → 应用更新」可关闭自动检查、手动检查或查看发布说明。
 
-两种版本都通过「下载更新」获取更新程序并校验大小和 SHA-256。保存工作后，点「更新并重启」并确认，Trio 会在任务空闲时退出并原地更新。便携版保持便携模式，不创建快捷方式和卸载项。
+Windows 安装版和便携版都通过「下载更新」获取更新程序并校验大小和 SHA-256。保存工作后，点「更新并重启」并确认，Trio 会在任务空闲时退出并原地更新。便携版保持便携模式，不创建快捷方式和卸载项。
+
+macOS 和 Linux 从 v1.3.0 开始支持检查更新。下载并校验后，Trio 会定位到安装包；请保存工作、退出应用，再手动安装或替换。
 
 v1.0.0 用户请先从托盘完全退出，再手动安装新版或解压到新文件夹。两种版本共用本机配置和工作树，卸载时保留这些数据。
 
@@ -196,7 +201,7 @@ Windows 打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环�
 
 ## 跨平台构建
 
-以下是开发版的构建目标，不代表对应的正式包已发布。请在目标系统运行 `npm ci` 和 `npm run build:release`。
+以下是 v1.3.0 的正式构建目标。自行打包时，请在目标系统运行 `npm ci` 和 `npm run build:release`。
 
 | 系统 | 目标架构 | 文件 | 更新方式 |
 | --- | --- | --- | --- |
@@ -206,7 +211,7 @@ Windows 打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环�
 
 - 工作流验收与自定义 CLI 在 Windows 下使用 PowerShell，在 macOS 和 Linux 下使用 `/bin/sh`。导入其他平台的工作流时，先检查命令是否兼容，再决定是否信任。
 - Windows x64 可在应用内安装 Antigravity CLI。其他系统请自行安装官方 `agy`，确保可在 PATH 中找到，或在设置中填写绝对路径。Python SDK 仍为可选项。
-- 桌面 QQ 自动化只支持 Windows。其他系统可以使用 OneBot、Webhook 和系统通知。macOS 的开发构建使用临时签名，未经 Apple Developer ID 签名和公证。
+- 桌面 QQ 自动化只支持 Windows。其他系统可以使用 OneBot、Webhook 和系统通知。
 
 ### 发布前检查
 
