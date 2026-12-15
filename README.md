@@ -126,9 +126,11 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 ### DeepSeek Harness 自动接入
 
-安装并登录 DeepSeek Harness 后，将 DeepSeek 节点设为「本地 CLI / SDK」。Trio 会先查找 PATH 中的 `dsh`，再查找常用安装目录。Windows 默认安装无需手选 `dsh.cmd`，也不需要更改系统 PATH。
+安装 DeepSeek Harness 后，将 DeepSeek 节点设为「本地 CLI / SDK」。Trio 会先查找 PATH 中的 `dsh`，再查找常用安装目录。Windows 默认安装无需手选 `dsh.cmd`，也不需要更改系统 PATH。
 
-「设置 → 通道与凭据」显示实际检测到的版本和路径。路径留空或填 `dsh` 表示自动检测；手动指定的路径优先，路径无效时不会改用其他安装。默认通过 `dsh headless -` 从标准输入发送任务，实际模型由 Harness 配置决定。已有自定义参数模板仍然生效。检测到启动器不代表账号已登录。
+「设置 → 通道与凭据」显示实际检测到的版本和路径。路径留空或填 `dsh` 表示自动检测；手动指定的路径优先，路径无效时不会改用其他安装。默认通过 `dsh headless -` 从标准输入发送任务，实际模型由 Harness 配置决定。已有自定义参数模板仍然生效。
+
+**已检测到 dsh，但提示缺少凭据？** 版本检测只验证启动器。请在 Harness 中为 `headless` 模式配置凭据，无需重选路径。也可在 Trio「通道与凭据」填写 DeepSeek API Key 并将节点切换到 API 通道。
 
 ### Antigravity 免 Python 接入
 
