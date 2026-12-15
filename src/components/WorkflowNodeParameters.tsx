@@ -88,7 +88,7 @@ export function NodeParameters({ node, models, change, rename }: { node: Workflo
       {flag('autoMergeOnPass', '通过后自动合并')}
       {flag('requireVerification', '缺少验证时暂停交付')}
       {node.kind === 'shell_verify' && <>
-        <label className="wf-stacked">校验命令<textarea rows={3} placeholder="每行一条 PowerShell 命令"
+        <label className="wf-stacked">校验命令<textarea rows={3} placeholder={window.aiHub.platform === 'win32' ? '每行一条 PowerShell 命令' : '每行一条 /bin/sh 命令'}
           value={(c.commands ?? []).join('\n')} onChange={(e) => change({ commands: e.target.value.split('\n') })} /></label>
         {flag('usePlanVerificationCommands', '同时执行方案中的校验命令')}
       </>}

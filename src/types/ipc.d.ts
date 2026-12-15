@@ -130,6 +130,8 @@ export interface BootstrapPayload {
 }
 
 export interface AiHubApi {
+  readonly platform: NodeJS.Platform;
+  readonly supportsAgyInstall: boolean;
   updateApp: (action: UpdateAction) => Promise<UpdateState>;
   onUpdateState: (callback: (state: UpdateState) => void) => () => void;
   sendRunMessage: (

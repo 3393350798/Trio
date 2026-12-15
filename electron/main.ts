@@ -5,6 +5,7 @@ import { BrowserWindow, Menu, Tray, app, globalShortcut } from 'electron';
 import { HubDatabase, type AppPersistedConfig } from './core/db.ts';
 import { GitWorktreeManager } from './core/gitWorktree.ts';
 import { mcpManager } from './core/mcpManager.ts';
+import { extendCliPath } from './core/platform.ts';
 import { ControlPlaneOrchestrator } from './core/orchestrator.ts';
 import { QqInboundRemoteController } from './core/qqInboundPoller.ts';
 import { SopScheduler } from './core/sopScheduler.ts';
@@ -18,39 +19,6 @@ const smokeTempDir = isSmokeTest ? fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub
 // Electron derives userData from productName. Continue opening the existing desktop profile.
 app.setPath('userData', smokeTempDir ?? path.join(app.getPath('appData'), 'AI 研发中台'));
 if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
-
-function ensureWindowsCliPaths(): void {
-  if (process.platform !== 'win32') return;
-  const appData = process.env.APPDATA || '';
-  const localAppData = process.env.LOCALAPPDATA || '';
-  const userProfile = process.env.USERPROFILE || os.homedir();
-  const candidates = [
-    appData ? path.join(appData, 'npm') : '',
-    'C:\\Program Files\\Git\\cmd',
-    'C:\\Program Files\\Git\\bin',
-    localAppData ? path.join(localAppData, 'Programs', 'Git', 'cmd') : '',
-    userProfile ? path.join(userProfile, '.local', 'bin') : '',
-  ].filter((p) => Boolean(p) && fs.existsSync(p));
-
-  const currentPath = process.env.PATH || process.env.Path || '';
-  const existing = new Set(
-    currentPath
-      .split(';')
-      .map((s) => s.trim().replace(/[\\/]+$/, '').toLowerCase())
-      .filter(Boolean),
-  );
-  const toAppend: string[] = [];
-  for (const dir of candidates) {
-    const norm = dir.replace(/[\\/]+$/, '').toLowerCase();
-    if (!existing.has(norm)) {
-      existing.add(norm);
-      toAppend.push(dir);
-    }
-  }
-  if (toAppend.length > 0) {
-    process.env.PATH = currentPath ? `${currentPath};${toAppend.join(';')}` : toAppend.join(';');
-  }
-}
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -153,8 +121,8 @@ function createMainWindow(): BrowserWindow {
     show: !isSmokeTest,
     backgroundColor: '#0d0d0f',
     title: 'Trio · 三重奏 — Claude · Gemini · GPT 协同研发与三方共审',
-    titleBarStyle: 'hidden',
-    titleBarOverlay: {
+    titleBarStyle: process.platform === 'darwin' ? 'default' : 'hidden',
+    titleBarOverlay: process.platform === 'darwin' ? false : {
       color: '#0d0d0f',
       symbolColor: '#a1a1aa',
       height: 38,
@@ -169,7 +137,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.on('close', (e) => {
-    if (!isQuitting && !isSmokeTest && db?.getConfig().minimizeToTray !== false) {
+    if (!isQuitting && !isSmokeTest && tray && db?.getConfig().minimizeToTray !== false) {
       e.preventDefault();
       win.hide();
     }
@@ -244,7 +212,7 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 function startApplication(): void {
-  ensureWindowsCliPaths();
+  extendCliPath();
   const dataRoot = smokeTempDir ?? path.join(app.getPath('userData'), 'ai-coding-control-plane');
 
   const dbPath = path.join(dataRoot, 'hub-state.sqlite');

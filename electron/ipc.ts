@@ -60,7 +60,19 @@ async function openSandbox(targetPath: string, mode: SandboxOpenMode): Promise<{
       break;
     }
     case 'terminal':
-      if (process.platform !== 'win32') throw new Error('此入口需要 Windows PowerShell。');
+      if (process.platform === 'darwin') {
+        await execFileAsync('/usr/bin/open', ['-a', 'Terminal', cwd], { timeout: 8000 });
+        break;
+      }
+      if (process.platform === 'linux') {
+        const terminals = ['xdg-terminal-exec', 'x-terminal-emulator', 'gnome-terminal', 'konsole', 'xterm'];
+        const terminal = terminals.find(name => (process.env.PATH || '').split(':').some(dir =>
+          path.isAbsolute(dir) && fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()));
+        if (!terminal) throw new Error('未检测到终端，请安装 xdg-terminal-exec 或系统终端。');
+        await spawnDetached(terminal, [], cwd);
+        break;
+      }
+      if (process.platform !== 'win32') throw new Error('当前系统不支持打开终端。');
       // The path is supplied as cwd, never interpolated into a shell command.
       await execFileAsync('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-Command',
@@ -68,6 +80,10 @@ async function openSandbox(targetPath: string, mode: SandboxOpenMode): Promise<{
       ], { cwd, windowsHide: true, timeout: 8000 });
       break;
     case 'vscode': {
+      if (process.platform === 'darwin') {
+        await execFileAsync('/usr/bin/open', ['-a', 'Visual Studio Code', cwd], { timeout: 8000 });
+        break;
+      }
       if (process.platform !== 'win32') {
         await spawnDetached('code', [cwd], cwd);
         break;
@@ -172,7 +188,7 @@ async function probeSingleCli(
 export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
   const creds = db.getConfig().credentials;
   return Promise.all([
-    probeSingleCli('git', 'git', ['--version'], '请安装 Git for Windows 并加入 PATH'),
+    probeSingleCli('git', 'git', ['--version'], '请安装 Git 并加入 PATH'),
     probeSingleCli(
       'codex',
       creds.codexCliPath || 'codex',

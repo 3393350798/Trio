@@ -1,3 +1,4 @@
+import { defaultPython } from './platform.ts';
 import type {
   AutomationSwitches,
   GlobalCredentials,
@@ -264,7 +265,7 @@ export const DEFAULT_CREDENTIALS: GlobalCredentials = {
   codexCliPath: 'codex',
   dshCliPath: 'dsh',
   dshArgsTemplate: '',
-  pythonPath: 'python',
+  pythonPath: defaultPython,
   customCliTemplate: '',
 };
 
@@ -291,8 +292,8 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   pushRemoteReplyToQq: false,
   remotePollIntervalSec: 8,
   onebotReversePort: 38910,
-  enabled: true,
-  channel: 'qq_desktop',
+  enabled: process.platform === 'win32',
+  channel: process.platform === 'win32' ? 'qq_desktop' : 'webhook',
   qqTargetName: '我的手机',
   qqSendKey: 'enter',
   onebotHttpUrl: 'http://127.0.0.1:3000',

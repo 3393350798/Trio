@@ -19,7 +19,8 @@
     "test:updater": "node --experimental-strip-types --test tests/updater.test.ts",
     "test:instance": "npm run build:electron && electron tests/single-instance.cjs",
     "test:antigravity": "node --experimental-strip-types --test tests/antigravity.test.ts",
-    "test": "npm run test:antigravity && npm run test:updater && node --experimental-strip-types tests/e2e-orchestrator.test.ts"
+    "test:platform": "node --experimental-strip-types --test tests/platform.test.ts",
+    "test": "npm run test:platform && npm run test:antigravity && npm run test:updater && node --experimental-strip-types tests/e2e-orchestrator.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

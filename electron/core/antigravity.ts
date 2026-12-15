@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { defaultPython } from './platform.ts';
 import type { GlobalCredentials } from './types.ts';
 
 const run = promisify(execFile);
@@ -17,7 +18,7 @@ export function resolveAgyCli(configured = ''): string | undefined {
   if (explicit && !/^agy(?:\.exe)?$/i.test(explicit)) {
     if (!path.isAbsolute(explicit) || (process.platform === 'win32' && !/\.exe$/i.test(explicit)) ||
       !fs.statSync(explicit, { throwIfNoEntry: false })?.isFile()) {
-      throw new Error('Antigravity CLI 路径无效，请指定 agy.exe 的完整路径或留空自动检测。');
+      throw new Error('Antigravity CLI 路径无效，请指定可执行文件的完整路径或留空自动检测。');
     }
     return explicit;
   }
@@ -30,7 +31,7 @@ export function resolveAgyCli(configured = ''): string | undefined {
 export function selectAgyCli(credentials: GlobalCredentials) {
   if (credentials.antigravityMode === 'sdk') return undefined;
   const cli = resolveAgyCli(credentials.agyCliPath);
-  if (!cli && credentials.antigravityMode === 'cli') throw new Error('未找到 Antigravity CLI，请在「设置 → 通道与凭据」安装或指定 agy.exe。');
+  if (!cli && credentials.antigravityMode === 'cli') throw new Error('未找到 Antigravity CLI，请安装官方 CLI 并在「设置 → 通道与凭据」指定路径。');
   return cli;
 }
 
@@ -44,7 +45,7 @@ export async function probeAntigravity(credentials: GlobalCredentials) {
       const { stdout } = await run(cli, ['--version'], options);
       return { name, command, available: true, resolvedPath: cli, version: `CLI ${stdout.trim().slice(0, 40)}` };
     }
-    command = credentials.pythonPath.trim() || 'python';
+    command = credentials.pythonPath.trim() || defaultPython;
     const script = 'from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig; from importlib.metadata import version; print(version("google-antigravity"))';
     const { stdout } = await run(command, ['-c', script], options);
     return { name, command, available: true, resolvedPath: command, version: `Python SDK ${stdout.trim().slice(0, 40)}` };

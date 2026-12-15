@@ -402,15 +402,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <section className="space-y-2 rounded-xl border border-white/[0.09] bg-[#16161a] px-3.5 py-3">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h3 className="text-xs font-semibold text-zinc-100">启用系统通知 (Windows 原生通知)</h3>
+          <h3 className="text-xs font-semibold text-zinc-100">启用系统通知</h3>
           <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-            在方案待确认、人工裁决、交付就绪待合并、合并完成或异常失败时调用 Windows 系统原生通知（自动收入系统通知中心，点击直达会话）
+            在方案待确认、人工裁决、交付就绪、合并完成或执行失败时发送系统通知。通知的显示方式取决于系统设置。
           </p>
         </div>
         <button
           type="button"
           role="switch"
-          aria-label="启用系统通知 (Windows 原生通知)"
+          aria-label="启用系统通知"
           aria-checked={desktopToastEnabled}
           disabled={savingDesktopToast}
           onClick={() => void toggleDesktopToast()}
@@ -617,14 +617,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     {creds.antigravityMode !== 'sdk' && <div className="flex items-center gap-2 flex-wrap">
                       <input aria-label="Antigravity CLI 路径" value={creds.agyCliPath} disabled={!!agyBusy}
-                        placeholder="自动检测 agy.exe" className={INPUT_CLS + ' min-w-40 flex-1'}
+                        placeholder={window.aiHub.platform === 'win32' ? '自动检测 agy.exe' : '自动检测 agy'} className={INPUT_CLS + ' min-w-40 flex-1'}
                         onChange={event => { updateCred('agyCliPath', event.target.value); setAgyMessage(''); }} />
-                      <button type="button" disabled={!!agyBusy} onClick={() => void setupAgy('install')}
+                      {window.aiHub.supportsAgyInstall ? <button type="button" disabled={!!agyBusy} onClick={() => void setupAgy('install')}
                         title="从 Google 下载并校验 Windows x64 CLI，约 300 MB"
                         className="inline-flex items-center gap-1.5 text-violet-200 bg-violet-500/10 hover:bg-violet-500/20 px-2.5 py-1.5 rounded-md disabled:opacity-50">
                         {agyBusy === 'install' ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
                         {agyBusy === 'install' ? '下载并校验中' : '安装 CLI'}
-                      </button>
+                      </button> : <span className="text-zinc-400">请先安装官方 agy，再填入路径或加入 PATH。</span>}
                       <button type="button" disabled={!!agyBusy || (!justInstalled && creds.agyCliPath !== config.credentials.agyCliPath)}
                         onClick={() => void setupAgy('login')} title="使用官方 CLI 登录 Google 账号"
                         className="inline-flex items-center gap-1.5 text-zinc-200 bg-white/5 hover:bg-white/10 px-2.5 py-1.5 rounded-md disabled:opacity-50">
@@ -635,7 +635,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {creds.antigravityMode !== 'cli' && <label className="flex items-center gap-2">
                       <span className="shrink-0">{creds.antigravityMode === 'auto' ? '备用 Python 路径' : 'Python 路径'}</span>
                       <input value={creds.pythonPath} onChange={event => updateCred('pythonPath', event.target.value)}
-                        placeholder="python" className={INPUT_CLS} />
+                        aria-label="Python 路径" placeholder={window.aiHub.platform === 'win32' ? 'python' : 'python3'} className={INPUT_CLS} />
                     </label>}
                     {agyMessage && <p role="status" className="break-words text-zinc-300">{agyMessage}</p>}
                   </div>
@@ -796,7 +796,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-200 group-hover:text-white">
                     <Smartphone className="w-3.5 h-3.5 text-zinc-400" />
-                    启用任务通知与 QQ「我的手机」推送
+                    {window.aiHub.platform === 'win32' ? '启用任务通知与 QQ「我的手机」推送' : '启用任务通知与 OneBot / Webhook 推送'}
                   </div>
                   <div className="text-[10.5px] text-zinc-500 mt-0.5">
                     在方案待确认、人工裁决、终局完成或失败时自动将进度与交付物推送至手机
@@ -842,7 +842,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         desc: '飞书 / 钉钉 / 企业微信 / 自定义 HTTP',
                       },
                     ] as const
-                  ).map((opt) => (
+                  ).filter(opt => opt.id !== 'qq_desktop' || window.aiHub.platform === 'win32').map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
@@ -1050,7 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </label>
                 )}
                 <p className="text-[10.5px] text-zinc-500">
-                  保持 QQ「我的手机」窗口可见，或将 OneBot v11 的反向 HTTP 指向 127.0.0.1:{notif.onebotReversePort || 38910}。
+                  {window.aiHub.platform === 'win32' && '保持 QQ「我的手机」窗口可见，或'}将 OneBot v11 的反向 HTTP 指向 127.0.0.1:{notif.onebotReversePort || 38910}。
                 </p>
                 <button type="button" onClick={() => void handleProbeInbound()}
                   disabled={probingInbound || relaunchingQq}
@@ -1070,7 +1070,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>OneBot 127.0.0.1:{inboundProbe.onebotPort}</span>
                     <span>轮询 {inboundProbe.pollIntervalSec}s</span>
                   </div>
-                  {!inboundProbe.error && (!inboundProbe.snapshot.qqRunning ? (
+                  {window.aiHub.platform === 'win32' && !inboundProbe.error && (!inboundProbe.snapshot.qqRunning ? (
                     <p className="text-amber-300">桌面 QQ 未运行</p>
                   ) : inboundProbe.snapshot.accessibilityReady ? (
                     <div className="space-y-1 text-zinc-400">

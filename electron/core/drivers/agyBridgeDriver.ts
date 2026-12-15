@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
 import { selectAgyCli } from '../antigravity.ts';
+import { defaultPython, shellCommand } from '../platform.ts';
 import { runAgyCli } from './agyCliDriver.ts';
 import { UsageTracker } from './usage.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
@@ -17,7 +18,7 @@ export async function runAntigravityBridgeDriver(
 
   const cli = selectAgyCli(ctx.credentials);
   if (cli) return runAgyCli(ctx, cli);
-  const pythonBin = ctx.credentials.pythonPath.trim() || 'python';
+  const pythonBin = ctx.credentials.pythonPath.trim() || defaultPython;
   const payload = JSON.stringify({
     model: ctx.modelId,
     thinking_level: ctx.thinkingLevel,
@@ -116,7 +117,7 @@ async function runCustomTemplateCli(ctx: DriverInvokeContext): Promise<DriverInv
 
   const usage = new UsageTracker();
   return new Promise<DriverInvokeResult>((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmdLine], {
+    const child = spawn(...shellCommand(cmdLine), {
       cwd: ctx.cwd,
       windowsHide: true,
       env: {
@@ -140,6 +141,10 @@ async function runCustomTemplateCli(ctx: DriverInvokeContext): Promise<DriverInv
     });
     child.stderr.on('data', (d) => {
       err += d.toString();
+    });
+    child.once('error', reject);
+    child.stdin.on('error', error => {
+      if ((error as NodeJS.ErrnoException).code !== 'EPIPE') reject(error);
     });
     child.stdin.write(combined, 'utf-8');
     child.stdin.end();

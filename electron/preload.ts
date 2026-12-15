@@ -23,6 +23,8 @@ import type {
 } from './core/types.ts';
 
 const api = {
+  platform: process.platform,
+  supportsAgyInstall: process.platform === 'win32' && process.arch === 'x64',
   updateApp: (action: Parameters<AiHubApi['updateApp']>[0]) => ipcRenderer.invoke('hub:update', action),
   onUpdateState: (callback: Parameters<AiHubApi['onUpdateState']>[0]) => {
     const listener = (_event: Electron.IpcRendererEvent, state: Parameters<typeof callback>[0]) => callback(state);

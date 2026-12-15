@@ -5,7 +5,7 @@ import type { SandboxOpenMode } from '../types/ipc';
 const options = [
   { mode: 'vscode', label: 'VS Code', icon: Code2 },
   { mode: 'explorer', label: '资源管理器', icon: FolderOpen },
-  { mode: 'terminal', label: '终端 (PowerShell)', icon: Terminal },
+  { mode: 'terminal', label: '系统终端', icon: Terminal },
 ] as const;
 
 export function SandboxOpenMenu({ targetPath, compact = false }: { targetPath: string; compact?: boolean }) {

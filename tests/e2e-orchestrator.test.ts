@@ -318,7 +318,7 @@ async function testDshFileBlockMaterializationAndSandboxGuard(): Promise<void> {
   fs.mkdirSync(sandboxDir, { recursive: true });
 
   const mockScriptJs = path.join(tmpRoot, 'mock-dsh.mjs');
-  const mockWrapperCmd = path.join(tmpRoot, 'mock-dsh.cmd');
+  const mockWrapperCmd = path.join(tmpRoot, process.platform === 'win32' ? 'mock-dsh.cmd' : 'mock-dsh');
 
   fs.writeFileSync(
     mockScriptJs,
@@ -332,7 +332,9 @@ async function testDshFileBlockMaterializationAndSandboxGuard(): Promise<void> {
       `});\n`,
     'utf-8',
   );
-  fs.writeFileSync(mockWrapperCmd, `@echo off\r\nnode "${mockScriptJs}"\r\n`, 'utf-8');
+  fs.writeFileSync(mockWrapperCmd, process.platform === 'win32'
+    ? `@echo off\r\nnode "${mockScriptJs}"\r\n`
+    : `#!/bin/sh\nexec node "${mockScriptJs}"\n`, { mode: 0o755 });
 
   const toolCalls: Array<{ name: string; detail: string }> = [];
 
@@ -3516,7 +3518,7 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
     const custom = minimalWorkflow();
     const advisor = makeWorkflowNode('custom_agent', 'advisor', 0, 0, '分析顾问', {
       customInputs: ['task'], customPrompt: '精确分析输入。', promptMode: 'override',
-      userPromptTemplate: '模板任务={{task}}', postVerifyCommands: ["Set-Content -LiteralPath 'post.txt' -Value 'ok'"],
+      userPromptTemplate: '模板任务={{task}}', postVerifyCommands: [`node -e "require('fs').writeFileSync('post.txt','ok')"`],
     });
     assert.deepEqual(getNodeSockets(advisor).inputs.map((p) => p.id), ['task']);
     const oldTool = makeWorkflowNode('custom_agent', 'saved-tool', 0, 0, '旧版按需工具', {
@@ -3608,7 +3610,7 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
       graph.edges.push({ ...edge, id: edge.id + '-sql', source: edge.source === 'eng' ? 'sql' : edge.source,
         target: edge.target === 'eng' ? 'sql' : edge.target });
     }
-    graph.nodes.find((node) => node.id === 'verify')!.config.commands = ['Write-Output "graph verification marker"'];
+    graph.nodes.find((node) => node.id === 'verify')!.config.commands = ['echo "graph verification marker"'];
     const saved = db.saveConfig({ activeWorkflowGraph: graph, savedWorkflowGraphs: [graph, graph] });
     assert.equal(saved.savedWorkflowGraphs?.length, 1);
     assert.deepEqual(db.getConfig().activeWorkflowGraph, normalizeWorkflowGraph(graph));
@@ -3678,7 +3680,7 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
 
     const external = minimalWorkflow();
     external.nodes.push(makeWorkflowNode('shell_verify', 'verify', 0, 0, '验证脚本', {
-      commands: ["Set-Content -LiteralPath 'workflow-test-marker.txt' -Value 'confirmed'"], usePlanVerificationCommands: false,
+      commands: [`node -e "require('fs').writeFileSync('workflow-test-marker.txt','confirmed')"`], usePlanVerificationCommands: false,
     }));
     external.edges[1].target = 'verify';
     external.edges.push({ id: 'verify-out', source: 'verify', sourcePort: 'workspace', target: 'delivery', targetPort: 'workspace' });
@@ -3759,7 +3761,7 @@ async function testGraphFinalAuditSteerAndQueue(): Promise<void> {
     const graph = minimalWorkflow();
     graph.nodes.find((node) => node.id === 'delivery')!.config.enableFinalAudit = true;
     graph.nodes.push(makeWorkflowNode('shell_verify', 'verify', 0, 0, '验证增量轮次', {
-      commands: ["Write-Output 'audit92-verify'"], usePlanVerificationCommands: false,
+      commands: ['echo "audit92-verify"'], usePlanVerificationCommands: false,
     }));
     graph.edges[1].target = 'verify';
     graph.edges.push({ id: 'verify-delivery', source: 'verify', sourcePort: 'workspace', target: 'delivery', targetPort: 'workspace' });

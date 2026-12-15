@@ -60,7 +60,7 @@ export const TopTitlebar: React.FC<TopTitlebarProps> = ({
       activeRun.status === 'ready_to_merge');
 
   return (
-    <header className="h-[38px] shrink-0 bg-[#0d0d0f] border-b border-white/[0.06] flex items-center justify-between px-2.5 pr-[142px] select-none app-drag">
+    <header className={`h-[38px] shrink-0 bg-[#0d0d0f] border-b border-white/[0.06] flex items-center justify-between px-2.5 select-none app-drag ${window.aiHub.platform === 'darwin' ? '' : 'pr-[142px]'}`}>
       {/* Left: Sidebar toggle + App brand + Repo badge */}
       <div className="flex items-center gap-2 min-w-0 app-no-drag">
         <button

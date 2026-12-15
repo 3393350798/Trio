@@ -1,0 +1,38 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const defaultPython = process.platform === 'win32' ? 'python' : 'python3';
+
+export function shellCommand(command: string, platform = process.platform): [string, string[]] {
+  return platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command]]
+    : ['/bin/sh', ['-c', command]];
+}
+
+export function extendCliPath() {
+  const home = os.homedir();
+  const windows = process.platform === 'win32';
+  const folders = windows ? [
+    process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd'),
+  ] : [
+    '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/snap/bin',
+    path.join(home, '.npm-global', 'bin'), path.join(home, '.volta', 'bin'),
+    path.join(home, '.bun', 'bin'), path.join(home, '.agy', 'bin'),
+    path.join(home, '.antigravity', 'bin'),
+  ];
+  folders.push(path.join(home, '.local', 'bin'));
+  const entries = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const normalize = (folder: string) => windows ? path.normalize(folder).toLowerCase() : path.normalize(folder);
+  const known = new Set(entries.map(normalize));
+  for (const folder of folders) {
+    if (!folder || !path.isAbsolute(folder) || known.has(normalize(folder))) continue;
+    if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) continue;
+    entries.push(folder);
+    known.add(normalize(folder));
+  }
+  process.env.PATH = entries.join(path.delimiter);
+}

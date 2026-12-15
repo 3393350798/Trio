@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { shellCommand } from './platform.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -49,7 +50,7 @@ export async function runShellVerification(
     if (!trimmed) continue;
 
     const single = await new Promise<{ code: number; output: string }>((resolve) => {
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', trimmed], {
+      const child = spawn(...shellCommand(trimmed), {
         cwd,
         windowsHide: true,
         env: { ...process.env, CI: 'true' },

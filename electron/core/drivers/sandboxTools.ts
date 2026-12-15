@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_NOTIFICATION_SETTINGS } from '../defaults.ts';
+import { shellCommand } from '../platform.ts';
 import { sendToPhoneOrChannel } from '../qqBridge.ts';
 import { sftpDownload, sftpUpload, sshExec } from '../sshExecutor.ts';
 import type { NotificationSettings } from '../types.ts';
@@ -182,7 +183,7 @@ export function getToolDeclarations(policy: SandboxPermissionPolicy) {
         parameters: {
           type: 'object',
           properties: {
-            command: { type: 'string', description: 'PowerShell command to execute.' },
+            command: { type: 'string', description: process.platform === 'win32' ? 'PowerShell command to execute.' : 'POSIX /bin/sh command to execute.' },
           },
           required: ['command'],
         },
@@ -397,7 +398,7 @@ export async function executeSandboxTool(
         }
         const cmd = String(args.command || '');
         const output = await new Promise<string>((resolve) => {
-          const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+          const child = spawn(...shellCommand(cmd), {
             cwd: worktreeRoot,
             windowsHide: true,
             env: {
@@ -418,7 +419,7 @@ export async function executeSandboxTool(
           });
           child.on('close', (code) => {
             clearTimeout(timer);
-            resolve(`[exit=${code ?? 0}]\n${buf.slice(0, 12_000)}`);
+            resolve(`[exit=${code ?? 1}]\n${buf.slice(0, 12_000)}`);
           });
           child.on('error', (e) => {
             clearTimeout(timer);
