@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
+import { runCodexCliDriver } from '../electron/core/drivers/codexCliDriver.ts';
 import { runShellVerification } from '../electron/core/gitWorktree.ts';
 import { shellCommand } from '../electron/core/platform.ts';
 
@@ -12,6 +14,24 @@ test('select the host shell without expanding the command or the working directo
   for (const platform of ['darwin', 'linux'] as const) {
     assert.deepEqual(shellCommand(input, platform), ['/bin/sh', ['-c', input]]);
   }
+});
+
+test('launch a native Codex executable without splitting the workspace or executable path', async context => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'Trio 本地 CLI-'));
+  context.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 4 }));
+  fs.writeFileSync(path.join(cwd, 'exec'), `
+    process.stdin.resume();
+    process.stdin.once('end', () => {
+      const text = process.argv[process.argv.indexOf('-C') + 1];
+      console.log(JSON.stringify({item: {type: 'agent_message', text}}));
+    });
+  `);
+  const reply = await runCodexCliDriver({
+    credentials: { ...DEFAULT_CREDENTIALS, codexCliPath: process.execPath, openaiApiKey: '' },
+    cwd, modelId: 'fixture', thinkingLevel: 'low', writable: false, allowShellCommands: false,
+    systemPrompt: 'offline', userPrompt: 'test',
+  });
+  assert.equal(reply.finalText, cwd);
 });
 
 test('run verification in a non-ASCII directory and stop after a failure', async context => {

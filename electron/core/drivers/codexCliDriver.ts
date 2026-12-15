@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { stopCliProcess } from '../platform.ts';
+import { cliLaunch, stopCliProcess } from '../platform.ts';
 import { tokenCount, UsageTracker } from './usage.ts';
 import type {
   DriverUsageMetrics,
@@ -126,15 +126,14 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
   }
 
   const combinedPrompt = `${ctx.systemPrompt}\n\n---\n\n${ctx.userPrompt}`;
-  const codexBin = ctx.credentials.codexCliPath || 'codex';
+  const { bin: codexBin, shell } = cliLaunch(ctx.credentials.codexCliPath?.trim() || 'codex');
 
   const usage = new UsageTracker();
   let reportedUsage = false;
   return new Promise<DriverInvokeResult>((resolve, reject) => {
-    // On Windows npm installs `codex.cmd` alongside `codex.ps1`; shell: true or cmd.exe handles .cmd cleanly
     const child = spawn(codexBin, args, {
       cwd: ctx.cwd,
-      shell: process.platform === 'win32',
+      shell,
       windowsHide: true,
       env: {
         ...process.env,

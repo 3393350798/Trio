@@ -5,6 +5,13 @@ import path from 'node:path';
 
 export const defaultPython = process.platform === 'win32' ? 'python' : 'python3';
 
+export function cliLaunch(command: string) {
+  const bin = command.trim();
+  if (process.platform !== 'win32') return { bin, shell: false };
+  const executable = bin.replace(/^"(.+\.exe)"$/i, '$1');
+  return { bin: executable, shell: !/\.exe$/i.test(executable) };
+}
+
 export function stopCliProcess(child: ChildProcess): void {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform !== 'win32') {

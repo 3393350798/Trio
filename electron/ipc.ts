@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { BrowserWindow, dialog, ipcMain, net, shell } from 'electron';
 import { installAgyCli, probeAntigravity, resolveAgyCli } from './core/antigravity.ts';
 import { probeDshCli } from './core/dsh.ts';
+import { cliLaunch } from './core/platform.ts';
 import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
 import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
 import { mcpManager } from './core/mcpManager.ts';
@@ -131,7 +132,7 @@ async function probeSingleCli(
   versionArgs: string[],
   missingHint?: string,
 ): Promise<CliToolStatus> {
-  const bin = command.trim() || name;
+  const { bin, shell: useShell } = cliLaunch(command.trim() || name);
   let resolvedPath = '';
 
   try {
@@ -151,7 +152,7 @@ async function probeSingleCli(
 
   try {
     const { stdout, stderr } = await execFileAsync(bin, versionArgs, {
-      shell: process.platform === 'win32',
+      shell: useShell,
       windowsHide: true,
       timeout: 4000,
     });
