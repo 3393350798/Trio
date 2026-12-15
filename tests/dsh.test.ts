@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
+import { probeDshCli, resolveDshCli } from '../electron/core/dsh.ts';
+import { runDshCliDriver } from '../electron/core/drivers/dshCliDriver.ts';
+
+const windows = process.platform === 'win32';
+
+function fixture(context: TestContext) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trio dsh 测试-'));
+  context.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 4 }));
+  const install = (dir: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const cli = path.join(dir, windows ? 'dsh.cmd' : 'dsh');
+    const script = path.join(dir, 'fixture.cjs');
+    fs.writeFileSync(script, `
+      const args = process.argv.slice(2);
+      if (args[0] === '--version') console.log('fixture-version');
+      else if (args[0] === 'fail') { console.log('partial output'); process.exitCode = 1; }
+      else if (args[0] !== 'empty') console.log(JSON.stringify({args, input: require('node:fs').readFileSync(0, 'utf8')}));
+    `);
+    fs.writeFileSync(cli, windows ? `@echo off\r\n"${process.execPath}" "%~dp0fixture.cjs" %*\r\n` :
+      `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    return cli;
+  };
+  const bundled = install(windows ? path.join(home, 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin')
+    : path.join(home, '.dsh', 'bin'));
+  const request = {
+    credentials: { ...DEFAULT_CREDENTIALS, dshCliPath: bundled }, cwd: home, modelId: 'fixture', thinkingLevel: 'low',
+    writable: false, allowShellCommands: false, systemPrompt: '只读', userPrompt: '中文 & (test) %PATH%\n第二行',
+  };
+  return { home, install, bundled, request };
+}
+
+test('find the bundled dsh outside PATH and respect explicit choices and PATH precedence', context => {
+  const { home, install, bundled } = fixture(context);
+  const env = { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, PATH: '.' };
+  assert.equal(resolveDshCli('', env), bundled);
+  assert.equal(resolveDshCli('dsh', env), bundled);
+  const standalone = install(path.join(home, 'another bin'));
+  env.PATH = path.dirname(standalone);
+  assert.equal(resolveDshCli('dsh', env), standalone);
+  assert.equal(resolveDshCli(`"${bundled}"`, env), bundled);
+  assert.equal(resolveDshCli(path.join(home, 'missing'), env), undefined);
+  assert.equal(resolveDshCli('not-a-dsh-command', env), undefined);
+});
+
+test('probe and invoke dsh through a spaced path with a single stdin turn and optional custom flags', async context => {
+  const { bundled, request } = fixture(context);
+  const probe = await probeDshCli(bundled);
+  assert.equal(probe.available, true);
+  assert.equal(probe.version, 'fixture-version');
+  assert.equal(probe.resolvedPath, bundled);
+  const result = await runDshCliDriver(request);
+  assert.deepEqual(JSON.parse(result.finalText), {
+    args: ['headless', '-'], input: request.systemPrompt + '\n\n---\n\n' + request.userPrompt,
+  });
+  request.credentials.dshArgsTemplate = '--model {model} --effort {thinking}';
+  assert.deepEqual(JSON.parse((await runDshCliDriver(request)).finalText).args, ['--model', 'fixture', '--effort', 'low']);
+});
+
+test('do not treat empty or failed dsh output as a successful model response', async context => {
+  const { request } = fixture(context);
+  request.credentials.dshArgsTemplate = 'empty';
+  await assert.rejects(runDshCliDriver(request), /未返回有效内容/);
+  request.credentials.dshArgsTemplate = 'fail';
+  await assert.rejects(runDshCliDriver(request), /退出码 1/);
+  await assert.rejects(runDshCliDriver({ ...request, signal: AbortSignal.abort() }), { name: 'AbortError' });
+});

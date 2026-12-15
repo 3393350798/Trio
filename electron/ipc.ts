@@ -6,6 +6,7 @@ import os from 'node:os';
 import { promisify } from 'node:util';
 import { BrowserWindow, dialog, ipcMain, net, shell } from 'electron';
 import { installAgyCli, probeAntigravity, resolveAgyCli } from './core/antigravity.ts';
+import { probeDshCli } from './core/dsh.ts';
 import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
 import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
 import { mcpManager } from './core/mcpManager.ts';
@@ -164,7 +165,6 @@ async function probeSingleCli(
       resolvedPath: resolvedPath || bin,
     };
   } catch {
-    // If `where` found it even when `--version` isn't supported (e.g. custom wrapper like dsh)
     if (resolvedPath) {
       return {
         name,
@@ -201,12 +201,7 @@ export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
       ['--version'],
       '未检测到 Claude Code CLI，Claude 模型将尝试 Antigravity',
     ),
-    probeSingleCli(
-      'dsh',
-      creds.dshCliPath || 'dsh',
-      ['--version'],
-      '安装 dsh 并加入 PATH 即可即插即用，或将 DeepSeek 节点切为 API 通道',
-    ),
+    probeDshCli(creds.dshCliPath),
     probeAntigravity(creds),
   ]);
 }

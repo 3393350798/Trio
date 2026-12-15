@@ -50,6 +50,7 @@ export function workflowSmokeScript(): string {
     check(settings().querySelector('[data-settings-tab="channels"][aria-pressed="true"]') &&
       settings().innerText.includes('本地 CLI / SDK 路径'), 'channels tab is not the default');
     const agyMode = settings().querySelector('select[aria-label="Antigravity 通道"]');
+    check(settings().querySelector('#dsh-path') && settings().innerText.includes('DeepSeek Harness · dsh （自动检测）'), 'dsh auto detection missing');
     const agyPath = () => settings().querySelector('input[aria-label="Antigravity CLI 路径"]');
     const pythonPath = () => settings().querySelector('input[aria-label="Python 路径"]');
     check(agyMode?.value === 'auto' && agyPath() && pythonPath() && typeof window.aiHub.antigravity === 'function', 'missing Antigravity setup');

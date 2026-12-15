@@ -113,11 +113,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const claudeStatus = cliStatuses.find((status) => status.name === 'claude');
+  const dshStatus = cliStatuses.find(status => status.name === 'dsh');
   const agyStatus = cliStatuses.find(status => status.name === 'antigravity');
   const [agyBusy, setAgyBusy] = useState<'install' | 'login' | null>(null);
   const [agyInstalled, setAgyInstalled] = useState('');
   const [agyMessage, setAgyMessage] = useState('');
   const [creds, setCreds] = useState<GlobalCredentials>({ ...config.credentials });
+  const autoDsh = !creds.dshCliPath.trim() || /^dsh(?:\.cmd|\.exe|\.bat)?$/i.test(creds.dshCliPath.trim());
   const justInstalled = Boolean(agyInstalled && agyInstalled === creds.agyCliPath);
   const agyChanged = creds.agyCliPath !== config.credentials.agyCliPath || creds.antigravityMode !== config.credentials.antigravityMode;
   const setupAgy = async (action: 'install' | 'login') => {
@@ -641,16 +643,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      DeepSeek dsh CLI 路径（常规自动化任务）
+                    <label htmlFor="dsh-path" className="block text-[11px] text-zinc-400 mb-1">
+                      DeepSeek Harness · dsh {autoDsh ? '（自动检测）' : '（手动指定）'}
                     </label>
                     <input
+                      id="dsh-path"
                       type="text"
                       value={creds.dshCliPath}
                       onChange={(e) => updateCred('dshCliPath', e.target.value)}
-                      placeholder="dsh"
+                      placeholder="留空自动检测，或填写完整路径"
                       className={INPUT_CLS}
                     />
+                    <p className="mt-1 truncate text-[11px] text-zinc-500" title={dshStatus?.resolvedPath || dshStatus?.hint}>
+                      {creds.dshCliPath !== config.credentials.dshCliPath ? '保存后重新检测' : dshStatus?.available
+                        ? `已检测到 ${dshStatus.version} · ${dshStatus.resolvedPath}` : dshStatus?.hint || '正在检测 dsh…'}
+                    </p>
                   </div>
 
                   <div>
@@ -661,7 +668,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       type="text"
                       value={creds.dshArgsTemplate}
                       onChange={(e) => updateCred('dshArgsTemplate', e.target.value)}
-                      placeholder="留空默认走 stdin，环境变量注入 DEEPSEEK_THINKING_LEVEL"
+                      placeholder="留空默认使用 headless -，从标准输入接收任务"
                       className={INPUT_CLS}
                     />
                   </div>

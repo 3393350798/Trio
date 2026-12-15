@@ -58,6 +58,7 @@ const FAILOVER_ERROR_PATTERNS = [
   /\b503\b/i,
   /timeout|timed?\s*out/i,
   /未在系统\s*PATH\s*中检测到/i,
+  /未找到 DeepSeek CLI/,
 ];
 
 function isFailoverEligibleError(err: unknown): boolean {

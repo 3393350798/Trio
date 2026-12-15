@@ -1,11 +1,8 @@
 import { UsageTracker } from './usage.ts';
-import { execFile, spawn } from 'node:child_process';
-import fs from 'node:fs';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
+import { defaultDshArgs, dshCommand, resolveDshCli } from '../dsh.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
 import { executeSandboxTool, type SandboxPermissionPolicy } from './sandboxTools.ts';
-
-const execFileAsync = promisify(execFile);
 
 export function extractDshFileBlocks(text: string): Array<{ filePath: string; content: string }> {
   const blocks: Array<{ filePath: string; content: string }> = [];
@@ -25,20 +22,6 @@ export function extractDshFileBlocks(text: string): Array<{ filePath: string; co
   }
 
   return blocks;
-}
-
-async function isBinaryAvailable(bin: string): Promise<boolean> {
-  if (fs.existsSync(bin)) return true;
-  try {
-    const locateCmd = process.platform === 'win32' ? 'where.exe' : 'which';
-    const { stdout } = await execFileAsync(locateCmd, [bin], {
-      windowsHide: true,
-      timeout: 3000,
-    });
-    return stdout.trim().length > 0;
-  } catch {
-    return false;
-  }
 }
 
 function tokenizeArgsTemplate(template: string): string[] {
@@ -73,9 +56,8 @@ function tokenizeArgsTemplate(template: string): string[] {
 
 function buildDshMissingError(dshBin: string, rawDetail?: string): Error {
   return new Error(
-    `未在系统 PATH 中检测到本地 DeepSeek CLI 工具「${dshBin}」。\n` +
-      `• 安装 dsh 并加入系统 PATH（或在「通道与凭据设置」填写完整路径）后即可即插即用；\n` +
-      `• 或者你现在就可以点击上方「常规自动化任务 · DeepSeek」节点，将其热切换为「API 通道」并配置 DeepSeek API Key 立即执行！` +
+    `未找到 DeepSeek CLI「${dshBin}」。请安装 DeepSeek Harness，或在「通道与凭据」清空自定义路径以自动检测。\n` +
+      `也可以将 DeepSeek 节点切换到 API 通道。` +
       (rawDetail ? `\n\n[原始诊断]: ${rawDetail.slice(0, 400)}` : ''),
   );
 }
@@ -93,17 +75,16 @@ function isCommandNotFoundStderr(stderr: string, code: number | null): boolean {
 }
 
 export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverInvokeResult> {
-  const dshBin = ctx.credentials.dshCliPath?.trim() || 'dsh';
-  const available = await isBinaryAvailable(dshBin);
-  if (!available) {
-    throw buildDshMissingError(dshBin);
-  }
+  ctx.signal?.throwIfAborted();
+  const configured = ctx.credentials.dshCliPath?.trim() || 'dsh';
+  const dshBin = resolveDshCli(configured);
+  if (!dshBin) throw buildDshMissingError(configured);
 
   const template = ctx.credentials.dshArgsTemplate?.trim() || '';
   const combinedPrompt = `${ctx.systemPrompt}\n\n---\n\n${ctx.userPrompt}`;
 
   const usesPromptArg = template.includes('{prompt}');
-  const rawTokens = template ? tokenizeArgsTemplate(template) : [];
+  const rawTokens = template ? tokenizeArgsTemplate(template) : defaultDshArgs(dshBin);
   const args = rawTokens.map((tok) =>
     tok
       .replaceAll('{model}', ctx.modelId)
@@ -119,11 +100,12 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
   const effectiveApiKey = ctx.customApiKey?.trim() || ctx.credentials.deepseekApiKey;
   const effectiveBaseUrl = ctx.customBaseUrl?.trim() || ctx.credentials.deepseekBaseUrl;
 
+  const launch = dshCommand(dshBin, args);
   const usage = new UsageTracker();
   return new Promise<DriverInvokeResult>((resolve, reject) => {
-    const child = spawn(dshBin, args, {
+    const child = spawn(launch.bin, launch.args, {
       cwd: ctx.cwd,
-      shell: process.platform === 'win32',
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       windowsHide: true,
       env: {
         ...process.env,
@@ -149,27 +131,21 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
       ctx.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    child.stdout.on('data', (chunk) => {
-      const text = chunk.toString('utf-8');
+    child.stdout.setEncoding('utf8').on('data', (text: string) => {
+      if (ctx.signal?.aborted) return;
       usage.text(text);
       stdoutBuf += text;
       ctx.onDelta?.(text);
     });
 
-    child.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf-8');
+    child.stderr.setEncoding('utf8').on('data', (text: string) => {
+      stderrBuf = (stderrBuf + text).slice(-2000);
     });
 
-    if (!usesPromptArg) {
-      try {
-        child.stdin.write(combinedPrompt, 'utf-8');
-        child.stdin.end();
-      } catch {
-        // Ignore EPIPE if process exited immediately (e.g. dsh not found)
-      }
-    } else {
-      child.stdin.end();
-    }
+    child.stdin.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') reject(error);
+    });
+    child.stdin.end(usesPromptArg ? '' : combinedPrompt, 'utf8');
 
     child.on('error', (err: NodeJS.ErrnoException) => {
       ctx.signal?.removeEventListener('abort', onAbort);
@@ -182,16 +158,17 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
 
     child.on('close', (code) => {
       ctx.signal?.removeEventListener('abort', onAbort);
+      if (ctx.signal?.aborted) return reject(ctx.signal.reason);
       const finalText = stdoutBuf.trim();
 
-      if (code !== 0 && !finalText) {
+      if (code !== 0 || !finalText) {
         if (isCommandNotFoundStderr(stderrBuf, code)) {
           reject(buildDshMissingError(dshBin, stderrBuf.trim()));
           return;
         }
         reject(
           new Error(
-            `DeepSeek dsh CLI 退出码 ${code}。\n${
+            `DeepSeek dsh CLI ${code === 0 ? '未返回有效内容' : `退出码 ${code}`}。\n${
               stderrBuf.slice(-2000).trim() ||
               '请检查 dsh 参数模板，或将该槽位热切换至「API 通道」使用 DeepSeek API Key 运行。'
             }`,
@@ -215,6 +192,7 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
             const rejected: string[] = [];
 
             for (const block of fileBlocks) {
+              ctx.signal?.throwIfAborted();
               ctx.onToolCall?.('write_file', block.filePath);
               const writeRes = await executeSandboxTool(ctx.cwd, policy, 'write_file', {
                 path: block.filePath,
@@ -243,7 +221,7 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
         }
 
         return {
-          finalText: finalText || 'DeepSeek dsh CLI 已完成任务执行。',
+          finalText,
         };
       };
 
