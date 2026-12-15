@@ -1,0 +1,118 @@
+name: Desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: windows-x64
+          - os: macos-15
+            target: macos-arm64
+          - os: ubuntu-24.04
+            target: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - name: Check types
+        run: npx --offline tsc --noEmit
+      - name: Test workflows and updates
+        run: npm test
+      - name: Prepare NSIS on Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $compiler)) { choco install nsis -y --no-progress }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'NSIS unavailable' }
+          "MAKENSIS=$compiler" >> $env:GITHUB_ENV
+      - name: Test single instance
+        if: runner.os == 'Windows'
+        run: npm run test:instance
+      - name: Build native packages
+        run: npm run build:release
+      - name: Smoke test Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AI_HUB_SMOKE_TEST: '1'
+        run: |
+          $app = Start-Process -FilePath 'release/Trio/Trio.exe' -WindowStyle Hidden -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw "Smoke test failed: $($app.ExitCode)" }
+      - name: Smoke test macOS package
+        if: runner.os == 'macOS'
+        env:
+          AI_HUB_SMOKE_TEST: '1'
+        run: release/mac-arm64/Trio.app/Contents/MacOS/Trio
+      - name: Smoke test Linux package
+        if: runner.os == 'Linux'
+        env:
+          AI_HUB_SMOKE_TEST: '1'
+        run: xvfb-run -a release/linux-unpacked/trio
+      - name: Save native artifacts
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: packages-${{ matrix.target }}
+          path: |
+            release/Trio-v*-${{ matrix.target }}-setup.exe
+            release/Trio-v*-${{ matrix.target }}.zip
+            release/Trio-v*-${{ matrix.target }}.dmg
+            release/Trio-v*-${{ matrix.target }}.AppImage
+            release/Trio-v*-${{ matrix.target }}.deb
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  manifest:
+    needs: desktop
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: packages-*
+          path: release
+          merge-multiple: true
+      - name: Verify all six files and write the combined manifest
+        run: |
+          npm run release:manifest -- windows-x64 macos-arm64 linux-x64
+          cd release
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-metadata
+          path: |
+            release/latest.json
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
