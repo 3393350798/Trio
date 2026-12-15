@@ -22,6 +22,7 @@ function fixture(context: TestContext) {
       if (args[0] === '--version') console.log('fixture-version');
       else if (args[0] === 'wait') { console.log(process.pid); setTimeout(() => process.exit(), 6000); }
       else if (args[0] === 'fail') { console.log('partial output'); process.exitCode = 1; }
+      else if (args[0] === 'missing') { console.error('dsh: MISSING_CREDENTIAL: llm-deepseek: fixture-detail'); process.exitCode = 1; }
       else if (args[0] !== 'empty') console.log(JSON.stringify({args, input: require('node:fs').readFileSync(0, 'utf8')}));
     `);
     fs.writeFileSync(cli, windows ? `@echo off\r\n"${process.execPath}" "%~dp0fixture.cjs" %*\r\n` :
@@ -71,6 +72,16 @@ test('do not treat empty or failed dsh output as a successful model response', a
   request.credentials.dshArgsTemplate = 'fail';
   await assert.rejects(runDshCliDriver(request), /退出码 1/);
   await assert.rejects(runDshCliDriver({ ...request, signal: AbortSignal.abort() }), { name: 'AbortError' });
+});
+
+test('distinguish missing headless credentials from a missing dsh launcher without echoing raw diagnostics', async context => {
+  const { request } = fixture(context);
+  request.credentials.dshArgsTemplate = 'missing';
+  await assert.rejects(runDshCliDriver(request), (error: Error) => {
+    assert.match(error.message, /已找到 dsh.*headless.*缺少凭据/);
+    assert.doesNotMatch(error.message, /fixture-detail|未找到 DeepSeek CLI/);
+    return true;
+  });
 });
 
 test('stopping dsh also stops the process behind its launcher', async context => {

@@ -163,6 +163,13 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
       const finalText = stdoutBuf.trim();
 
       if (code !== 0 || !finalText) {
+        if (/\bMISSING_CREDENTIAL\b/i.test(stderrBuf)) {
+          reject(new Error(
+            '已找到 dsh，但 DeepSeek Harness 的 headless 模式缺少凭据。请在 Harness 中配置凭据，无需更改路径。' +
+            '也可在 Trio「通道与凭据」填写 DeepSeek API Key，并将节点切换到 API 通道。',
+          ));
+          return;
+        }
         if (isCommandNotFoundStderr(stderrBuf, code)) {
           reject(buildDshMissingError(dshBin, stderrBuf.trim()));
           return;
