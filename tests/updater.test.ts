@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HubDatabase } from '../electron/core/db.ts';
-import { parseRelease, RELEASES, TrioUpdater, type UpdateState } from '../electron/core/updater.ts';
+import { parseRelease, RELEASES, TrioUpdater, updateTarget, type UpdateState } from '../electron/core/updater.ts';
 
 const content = 'verified test data';
 function manifest(version = '1.10.0') {
@@ -68,6 +68,30 @@ test('legacy manifests upgrade through the canonical repository only', () => {
   assert.throws(() => parseRelease(release, '1.1.1'));
 });
 
+test('choose the native package and reject other platforms, architectures and the legacy host', () => {
+  assert.equal(updateTarget('linux', 'riscv64', false), undefined);
+  assert.equal(updateTarget('freebsd', 'x64', false), undefined);
+  for (const arch of ['arm64', 'x64']) {
+    for (const [platform, appImage, suffix] of [
+      ['win32', false, `windows-${arch}-setup.exe`], ['darwin', false, `macos-${arch}.dmg`],
+      ['linux', true, `linux-${arch}.AppImage`], ['linux', false, `linux-${arch}.deb`],
+    ] as const) {
+      const target = updateTarget(platform, arch, appImage);
+      assert.equal(target, suffix);
+      const release = manifest();
+      if (suffix !== 'windows-x64-setup.exe') assert.throws(() => parseRelease(release, '1.0.0', target));
+      const asset = release.assets[0];
+      asset.name = `Trio-v1.10.0-${suffix}`;
+      asset.browser_download_url = `${RELEASES}/download/v1.10.0/${asset.name}`;
+      assert.equal(parseRelease(release, '1.0.0', target)?.name, asset.name);
+      if (suffix !== 'windows-x64-setup.exe') {
+        asset.browser_download_url = asset.browser_download_url.replace('ZaneLiu114514', '3393350798');
+        assert.throws(() => parseRelease(release, '1.0.0', target));
+      }
+    }
+  }
+});
+
 test('manual retry, fallback to API, no downgrade or download in source mode', async context => {
   const { updater, mock, calls } = fixture(context, 'source');
   mock.offline = true;
@@ -81,6 +105,33 @@ test('manual retry, fallback to API, no downgrade or download in source mode', a
   assert.equal(calls.length, 6);
   await updater.act('download');
   assert.equal(calls.length, 6);
+});
+
+test('manual installation preserves the artifact name, verifies it again and never restarts', async context => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'trio-manual-test-'));
+  const release = manifest();
+  const target = 'macos-arm64.dmg';
+  const name = `Trio-v1.10.0-${target}`;
+  const url = `${RELEASES}/download/v1.10.0/${name}`;
+  Object.assign(release.assets[0], { name, browser_download_url: url });
+  const opened: string[] = [];
+  const updater = new TrioUpdater({ current: '1.9.1', mode: 'manual', automatic: true }, {
+    target, cache, busy: () => false, saveAutomatic: () => {}, notify: () => {},
+    confirm: async () => true, install: async file => { opened.push(file); },
+    fetch: async address => address === url ? new Response(content) : Response.json(release),
+  });
+  context.after(() => {
+    updater.stop();
+    fs.rmSync(cache, { force: true, recursive: true });
+  });
+  assert.equal((await updater.act('check')).phase, 'available');
+  assert.equal((await updater.act('download')).phase, 'ready');
+  assert.equal(opened.length, 0);
+  assert.equal((await updater.act('install')).phase, 'ready');
+  assert.equal(path.basename(opened[0]), name);
+  fs.writeFileSync(opened[0], 'changed');
+  assert.equal((await updater.act('install')).phase, 'available');
+  assert.equal(opened.length, 1);
 });
 
 test('scheduled checks respect preference and do not auto-download', async context => {

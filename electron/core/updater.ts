@@ -9,10 +9,20 @@ const SOURCES = [`${RELEASES}/latest/download/latest.json`, 'https://api.github.
 const VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
+type Arch = 'x64' | 'arm64';
+export type UpdateTarget = `windows-${Arch}-setup.exe` | `macos-${Arch}.dmg` | `linux-${Arch}.${'deb' | 'AppImage'}`;
+
+export function updateTarget(platform: NodeJS.Platform, arch: string, appImage: boolean): UpdateTarget | undefined {
+  if (arch !== 'x64' && arch !== 'arm64') return;
+  if (platform === 'win32') return `windows-${arch}-setup.exe`;
+  if (platform === 'darwin') return `macos-${arch}.dmg`;
+  if (platform === 'linux') return `linux-${arch}.${appImage ? 'AppImage' : 'deb'}`;
+}
+
 export type UpdateAction = 'status' | 'enable' | 'disable' | 'check' | 'download' | 'install' | 'releases';
 export type UpdateState = {
   current: string;
-  mode: 'installed' | 'portable' | 'source';
+  mode: 'installed' | 'portable' | 'manual' | 'source';
   automatic: boolean;
   phase: 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'ready' | 'installing' | 'error';
   latest?: string;
@@ -21,8 +31,9 @@ export type UpdateState = {
   message?: string;
 };
 
-type Release = { version: string; url: string; size: number; hash: string; notes: string };
+type Release = { version: string; name: string; url: string; size: number; hash: string; notes: string };
 type Dependencies = {
+  target?: UpdateTarget;
   fetch: (url: string, options: RequestInit) => Promise<Response>;
   cache: string;
   busy: () => boolean;
@@ -32,7 +43,7 @@ type Dependencies = {
   saveAutomatic: (enabled: boolean) => void;
 };
 
-export function parseRelease(data: unknown, current: string): Release | null {
+export function parseRelease(data: unknown, current: string, target: UpdateTarget = 'windows-x64-setup.exe'): Release | null {
   const payload = data as Record<string, unknown>;
   if (payload?.draft !== false || payload.prerelease !== false || typeof payload.tag_name !== 'string' ||
     !payload.tag_name.startsWith('v') || !VERSION.test(current)) throw new Error('版本信息无效');
@@ -41,16 +52,16 @@ export function parseRelease(data: unknown, current: string): Release | null {
   const previous = current.split('.').map(Number);
   const difference = version.split('.').map((part, index) => Number(part) - previous[index]).find(value => value !== 0);
   if (!difference || difference < 0) return null;
-  const name = `Trio-v${version}-windows-x64-setup.exe`;
+  const name = `Trio-v${version}-${target}`;
   const url = `${RELEASES}/download/v${version}/${name}`;
   const asset = Array.isArray(payload.assets) && payload.assets.find(candidate => candidate?.name === name);
   const legacyUrl = `https://github.com/3393350798/Trio/releases/download/v${version}/${name}`;
-  if (!asset || (asset.browser_download_url !== url && asset.browser_download_url !== legacyUrl) ||
+  if (!asset || (asset.browser_download_url !== url && (target !== 'windows-x64-setup.exe' || asset.browser_download_url !== legacyUrl)) ||
     !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
     asset.size > 512 * 1024 * 1024 || typeof asset.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest)) {
-    throw new Error('缺少可验证的 Windows x64 安装程序');
+    throw new Error('缺少当前系统和架构可用的安装包');
   }
-  return { version, url, size: asset.size, hash: asset.digest.slice(7).toLowerCase(),
+  return { version, name, url, size: asset.size, hash: asset.digest.slice(7).toLowerCase(),
     notes: typeof payload.body === 'string' ? payload.body.slice(0, 4000) : '' };
 }
 
@@ -134,7 +145,7 @@ export class TrioUpdater {
         const response = await this.request(url, 15_000);
         const parts = [];
         for await (const chunk of readLimited(response, 512 * 1024)) parts.push(chunk);
-        const release = parseRelease(JSON.parse(Buffer.concat(parts).toString()), this.state.current);
+        const release = parseRelease(JSON.parse(Buffer.concat(parts).toString()), this.state.current, this.deps.target);
         this.release = release ?? undefined;
         this.update({ phase: release ? 'available' : 'current', latest: release?.version, notes: release?.notes });
         return;
@@ -152,7 +163,7 @@ export class TrioUpdater {
     try {
       await mkdir(this.deps.cache, { recursive: true });
       folder = await mkdtemp(path.join(this.deps.cache, 'trio-'));
-      const file = path.join(folder, 'Trio-setup.exe');
+      const file = path.join(folder, this.state.mode === 'manual' ? release.name : 'Trio-setup.exe');
       const response = await this.request(release.url, 600_000);
       const digest = createHash('sha256');
       let bytes = 0;
@@ -189,6 +200,7 @@ export class TrioUpdater {
       if (this.abort.signal.aborted) return;
       if (this.deps.busy()) return this.update({ phase: 'ready', message: busyMessage });
       await this.deps.install(file);
+      if (this.state.mode === 'manual') this.update({ phase: 'ready', message: '请退出 Trio 后手动安装或替换应用。' });
     } catch {
       this.file = undefined;
       await rm(file, { force: true }).catch(() => {});

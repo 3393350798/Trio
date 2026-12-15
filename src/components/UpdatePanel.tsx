@@ -20,7 +20,7 @@ export function UpdatePanel({ state }: { state: UpdateState }) {
       <div className="flex items-center gap-2">
         <ArrowUpCircle size={16} className="text-violet-300" />
         <h3 className="font-semibold text-zinc-100">应用更新</h3>
-        <span className="text-zinc-400">Trio v{state.current} · {{ installed: '安装版', portable: '便携版', source: '手动更新' }[mode]}</span>
+        <span className="text-zinc-400">Trio v{state.current} · {{ installed: '安装版', portable: '便携版', manual: '手动安装', source: '手动更新' }[mode]}</span>
         <button type="button" className="ml-auto flex items-center gap-1 text-violet-200 hover:underline" onClick={() => run('releases')}>
           GitHub 发布页 <ExternalLink size={12} />
         </button>
@@ -36,7 +36,7 @@ export function UpdatePanel({ state }: { state: UpdateState }) {
           <button type="button" className={button} disabled={phase === 'checking'} onClick={() => run('check')}>检查更新</button>}
         {mode !== 'source' && (phase === 'available' || phase === 'ready') &&
           <button type="button" className={`${button} bg-violet-500/25`} onClick={() => run(phase === 'ready' ? 'install' : 'download')}>
-            {phase === 'ready' ? '更新并重启' : '下载更新'}
+            {phase !== 'ready' ? '下载更新' : mode === 'manual' ? '显示安装包' : '更新并重启'}
           </button>}
       </div>
       {phase === 'downloading' && <progress aria-label="更新下载进度" className="w-full accent-violet-300" value={progress} max={100} />}
