@@ -12,6 +12,7 @@
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-3974c5?style=flat-square" alt="Windows x64"></a>
   <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-18-8966c4?style=flat-square" alt="18 套内置工作流"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-8d567a?style=flat-square" alt="AGPL-3.0-only"></a>
+  <a href="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml"><img src="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml/badge.svg" alt="桌面端构建与测试"></a>
 </p>
 
 <p align="center">
@@ -26,13 +27,13 @@
   <br><sub>实机截图，模型响应为模拟 · <a href="./docs/examples/whiteboard.trio.json">获取白板工作流</a></sub>
 </p>
 
-Trio 是一款 Windows 桌面端 AI 编程工具。改个按钮颜色，直接在对话里提需求就行。遇到跨模块的任务，你可以像在 ComfyUI 里一样拖节点、连线，让前后端在**独立的 Git 工作树**里并行开发，再交给不同模型复核。每个模型节点也可以单独接入本地模型。
+Trio 是一款桌面端 AI 编程工具。改个按钮颜色，直接在对话里提需求就行。遇到跨模块的任务，你可以像在 ComfyUI 里一样拖节点、连线，让前后端在**独立的 Git 工作树**里并行开发，再交给不同模型复核。每个模型节点也可以单独接入本地模型。
 
 Trio 采用 [GNU AGPL 第 3 版](./LICENSE)（`AGPL-3.0-only`），**允许商业使用**。分发程序时须遵守相应的源码提供义务。若修改后的版本支持远程网络交互，须向所有通过网络与它交互的用户显著提供免费获取对应源码的途径。第三方组件按各自许可使用。
 
 ## 下载与安装
 
-[最新正式版](https://github.com/ZaneLiu114514/Trio/releases/latest) 提供两种 Windows x64 包。两者都自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git for Windows](https://git-scm.com/downloads/win)。
+[最新正式版](https://github.com/ZaneLiu114514/Trio/releases/latest) 的下载以发布页实际附件为准。下列 v1.2.0 Windows x64 包自带运行环境，无需安装 Node.js。要运行下面的示例，请先安装 [Git for Windows](https://git-scm.com/downloads/win)。其他系统可参考[跨平台构建说明](#跨平台构建)。
 
 | 选择 | 下载 v1.2.0 | 如何启动 |
 | --- | --- | --- |
@@ -157,7 +158,7 @@ v1.0.0 用户请先从托盘完全退出，再手动安装新版或解压到新�
 
 ## 从源码运行
 
-在 Windows 上准备 Git、Node.js 24 和 npm。首次安装依赖时会下载 Electron 运行时。
+准备 Git、Node.js 24 和 npm。首次启动或打包时需要下载与当前系统和 CPU 架构匹配的 Electron 运行时。
 
 ```sh
 git clone https://github.com/ZaneLiu114514/Trio.git
@@ -167,7 +168,7 @@ npm start
 ```
 
 <details>
-<summary><strong>开发、测试与 Windows 打包命令</strong></summary>
+<summary><strong>开发、测试与打包命令</strong></summary>
 
 | 命令 | 用途 |
 | --- | --- |
@@ -177,11 +178,13 @@ npm start
 | `npm run test:updater` | 检查版本筛选、偏好、下载校验和安装保护 |
 | `npm run test:antigravity` | 检查 CLI 选择、权限、流式协议及下载校验，不调用云端模型 |
 | `npm run test:instance` | 隔离验证窗口隐藏、最小化和多进程启动时的单实例行为 |
+| `npm run test:platform` | 验证系统终端选择、中文目录和命令失败时停止执行 |
+| `npm run test:smoke` | 构建后在隔离配置中启动应用，验证节点编辑、分享和工作流演练 |
 | `npm run build` | 构建前端、Electron 主进程和预加载脚本 |
 | `npm run build:exe` | 生成 `release/Trio/Trio.exe` 及其运行文件，分发时保留整个 `Trio` 文件夹 |
-| `npm run build:release` | 生成 Windows x64 安装程序、便携 ZIP、`latest.json` 和 `SHA256SUMS.txt` |
+| `npm run build:release` | 在目标系统上生成对应安装包及该系统的 `latest.json` 和 `SHA256SUMS.txt` |
 
-打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。应用与安装向导的图标由 `resources/trio.svg` 自动生成，无需另装绘图工具。同步 `package.json` 和锁文件的版本号，可用 `TRIO_RELEASE_NOTES` 设置更新摘要。把四个发行文件一起上传到同版本的 `vx.y.z` 正式 Release。客户端先查询 `latest.json`，失败时尝试 GitHub Releases API。
+Windows 打包需要 NSIS 3 Unicode。将 `makensis.exe` 加入 PATH 或把环境变量 `MAKENSIS` 设为其完整路径。图标由 `resources/trio.svg` 自动生成。macOS 和 Linux 通过 electron-builder 在各自系统打包。
 
 项目结构：[界面](./src/) · [工作流引擎与模型驱动](./electron/core/) · [自动化测试](./tests/) · [构建脚本](./scripts/) · [桥接资源](./resources/)
 
@@ -189,4 +192,24 @@ npm start
 
 ## 反馈问题
 
-欢迎在 [GitHub Issues](https://github.com/ZaneLiu114514/Trio/issues) 分享工作流或报告问题。请附上 Trio 版本、Windows 版本、使用的执行通道和复现步骤。提交前请移除密钥、私人对话、仓库路径和私有代码。
+欢迎在 [GitHub Issues](https://github.com/ZaneLiu114514/Trio/issues) 分享工作流或报告问题。请附上 Trio 版本、操作系统、CPU 架构、使用的执行通道和复现步骤。提交前请移除密钥、私人对话、仓库路径和私有代码。
+
+## 跨平台构建
+
+以下是开发版的构建目标，不代表对应的正式包已发布。请在目标系统运行 `npm ci` 和 `npm run build:release`。
+
+| 系统 | 目标架构 | 文件 | 更新方式 |
+| --- | --- | --- | --- |
+| Windows | x64 | 安装 EXE、便携 ZIP | 下载校验后，确认退出并原地更新 |
+| Linux | x64 | AppImage、DEB | 下载校验后定位文件，退出并手动安装或替换 |
+| macOS | Apple Silicon | DMG、ZIP | 下载校验后定位 DMG，退出并手动安装 |
+
+- 工作流验收与自定义 CLI 在 Windows 下使用 PowerShell，在 macOS 和 Linux 下使用 `/bin/sh`。导入其他平台的工作流时，先检查命令是否兼容，再决定是否信任。
+- Windows x64 可在应用内安装 Antigravity CLI。其他系统请自行安装官方 `agy`，确保可在 PATH 中找到，或在设置中填写绝对路径。Python SDK 仍为可选项。
+- 桌面 QQ 自动化只支持 Windows。其他系统可以使用 OneBot、Webhook 和系统通知。macOS 的开发构建使用临时签名，未经 Apple Developer ID 签名和公证。
+
+### 发布前检查
+
+[Desktop 工作流](./.github/workflows/desktop.yml) 在三个系统上检查类型、运行测试、打包并启动应用。它不自动创建 Release。非 PR 构建通过后，可下载各平台制品及合并的 `release-metadata`。手动汇总时，将同版本六个文件放入 `release/` 后执行 `npm run release:manifest -- windows-x64 macos-arm64 linux-x64`；缺任一文件即停止。不要把单平台的清单当成完整清单发布。
+
+确认版本与标签、包文件和哈希一致后，将统一的 `latest.json`、`SHA256SUMS.txt` 和各平台包放在同一版本下，并提供与构建一致的完整对应源码及构建说明。Windows x64 的清单保留旧仓库地址以兼容旧客户端；新客户端从当前仓库下载。
