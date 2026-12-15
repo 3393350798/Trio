@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { brandExecutable } from './windows-branding.mjs';
 
 const projectRoot = path.resolve(process.cwd());
-const electronDistDir = path.join(projectRoot, 'node_modules', 'electron', 'dist');
+if (process.platform !== 'win32') throw new Error('Use npm run build:release on macOS or Linux');
+const electronDistDir = path.dirname(createRequire(import.meta.url)('electron'));
 const distDir = path.join(projectRoot, 'dist');
 const distElectronDir = path.join(projectRoot, 'dist-electron');
 const bridgeSrc = path.join(projectRoot, 'resources', 'agy_bridge.py');

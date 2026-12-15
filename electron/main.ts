@@ -320,8 +320,8 @@ function startApplication(): void {
     });
 
     const consoleErrors: string[] = [];
-    mainWindow.webContents.on('console-message', (_e, level, message) => {
-      if (level >= 3) {
+    mainWindow.webContents.on('console-message', ({ level, message }) => {
+      if (level === 'error') {
         consoleErrors.push(message);
       }
     });
