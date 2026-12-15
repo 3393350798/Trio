@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stopCliProcess } from '../platform.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
 import { tokenCount, UsageTracker } from './usage.ts';
 
@@ -79,9 +80,15 @@ export async function runClaudeCliDriver(ctx: DriverInvokeContext): Promise<Driv
     spawnArgs = ['/d', '/s', '/c', '""' + executable + '" ' + args.map(arg => arg || '""').join(' ') + '"'];
   }
   return new Promise((resolve, reject) => {
+    const stopTree = windowsShim && ctx.connectivityTest ? ctx.signal : undefined;
     const child = spawn(bin, spawnArgs, {
-      cwd: ctx.cwd, env, windowsHide: true, windowsVerbatimArguments: windowsShim, signal: ctx.signal,
+      cwd: ctx.cwd, env, windowsHide: true, windowsVerbatimArguments: windowsShim, signal: stopTree ? undefined : ctx.signal,
     });
+    const onAbort = () => {
+      stopCliProcess(child);
+      reject(stopTree?.reason);
+    };
+    stopTree?.addEventListener('abort', onAbort, { once: true });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
@@ -90,10 +97,12 @@ export async function runClaudeCliDriver(ctx: DriverInvokeContext): Promise<Driv
       if ((error as NodeJS.ErrnoException).code !== 'EPIPE') reject(error);
     });
     child.on('error', (error: NodeJS.ErrnoException) => {
+      stopTree?.removeEventListener('abort', onAbort);
       if (error.code === 'ENOENT' && !windowsShim && fs.existsSync(ctx.cwd)) resolve(null);
       else reject(error);
     });
     child.on('close', (code) => {
+      stopTree?.removeEventListener('abort', onAbort);
       if (ctx.signal?.aborted) {
         reject(ctx.signal.reason);
         return;

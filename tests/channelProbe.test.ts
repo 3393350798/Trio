@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { testChannel } from '../electron/core/channelProbe.ts';
 import { CHANNEL_GROUPS } from '../electron/core/channelTests.ts';
 import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
@@ -61,6 +65,46 @@ test('skip missing credentials, reject unsafe addresses and never borrow another
   assert.equal((await testChannel('openai', draft, '', signal)).status, 'failed');
   assert.equal((await testChannel('claude', { ...draft, anthropicBaseUrl: '' }, '', signal)).status, 'skipped');
   assert.equal((await testChannel('codex', draft, '', AbortSignal.abort())).status, 'cancelled');
+});
+
+test('Claude tests disable tools and persistence, and stopping also ends the launched worker', async context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trio claude-'));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
+  const windows = process.platform === 'win32';
+  const shim = path.join(root, windows ? 'check.cmd' : 'check');
+  const script = path.join(root, 'worker.cjs');
+  const started = path.join(root, 'pid');
+  fs.writeFileSync(shim, windows ? `@echo off\r\n"${process.execPath}" "%~dp0worker.cjs" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(script, `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const prompt = fs.readFileSync(0, 'utf8');
+    if (!args.includes('--no-session-persistence') || args[args.indexOf('--tools') + 1] !== '' ||
+        !prompt.includes('TRIO_OK') || fs.readdirSync('.').length) process.exit(1);
+    if (process.env.ANTHROPIC_API_KEY === 'wait') {
+      fs.writeFileSync(require('node:path').join(__dirname, 'pid'), String(process.pid));
+      setTimeout(() => process.exit(1), 8000);
+    } else console.log(JSON.stringify({ type: 'result', result: 'TRIO_OK' }));
+  `);
+  const draft = { ...DEFAULT_CREDENTIALS, claudeCliPath: shim, anthropicBaseUrl: 'https://example.invalid', anthropicApiKey: 'test' };
+  const controller = new AbortController();
+  const result = await testChannel('claude', draft, '', controller.signal);
+  assert.equal(result.status, 'passed', result.message);
+  const pending = testChannel('claude', { ...draft, anthropicApiKey: 'wait' }, '', controller.signal);
+  for (let attempt = 0; attempt < 200 && !fs.existsSync(started); attempt++) await delay(25);
+  controller.abort();
+  assert.equal((await pending).status, 'cancelled');
+  const workerPid = Number(fs.readFileSync(started, 'utf8'));
+  assert.ok(Number.isInteger(workerPid) && workerPid > 0);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try { process.kill(workerPid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    await delay(50);
+  }
+  assert.fail('Claude worker still running after cancellation');
 });
 
 test('reject redirects, raw provider errors, wrong content and tool requests without retrying or leaking diagnostics', async context => {
