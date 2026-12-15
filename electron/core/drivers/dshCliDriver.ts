@@ -1,6 +1,7 @@
 import { UsageTracker } from './usage.ts';
 import { spawn } from 'node:child_process';
 import { defaultDshArgs, dshCommand, resolveDshCli } from '../dsh.ts';
+import { stopCliProcess } from '../platform.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
 import { executeSandboxTool, type SandboxPermissionPolicy } from './sandboxTools.ts';
 
@@ -120,7 +121,7 @@ export async function runDshCliDriver(ctx: DriverInvokeContext): Promise<DriverI
     let stderrBuf = '';
 
     const onAbort = () => {
-      child.kill();
+      stopCliProcess(child);
       reject(new Error('Task cancelled or paused by user.'));
     };
     if (ctx.signal) {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { stopCliProcess } from '../platform.ts';
 import { tokenCount, UsageTracker } from './usage.ts';
 import type {
   DriverUsageMetrics,
@@ -80,6 +81,7 @@ function materializeImageAttachments(attachments?: ImageAttachment[]): string[] 
 }
 
 export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<DriverInvokeResult> {
+  ctx.signal?.throwIfAborted();
   const tmpOutFile = path.join(
     os.tmpdir(),
     `ai-hub-codex-out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
@@ -146,7 +148,7 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
     let stderrBuf = '';
 
     const onAbort = () => {
-      child.kill();
+      stopCliProcess(child);
       cleanupTemps();
       reject(new Error('Task cancelled or paused by user.'));
     };
@@ -160,6 +162,7 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
+      if (ctx.signal?.aborted) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       try {
@@ -204,8 +207,10 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
       stderrBuf += chunk.toString();
     });
 
-    child.stdin.write(combinedPrompt, 'utf-8');
-    child.stdin.end();
+    child.stdin.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') reject(error);
+    });
+    child.stdin.end(combinedPrompt, 'utf8');
 
     child.on('error', (err) => {
       ctx.signal?.removeEventListener('abort', onAbort);

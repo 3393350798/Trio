@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
 import { probeDshCli, resolveDshCli } from '../electron/core/dsh.ts';
 import { runDshCliDriver } from '../electron/core/drivers/dshCliDriver.ts';
@@ -19,6 +20,7 @@ function fixture(context: TestContext) {
     fs.writeFileSync(script, `
       const args = process.argv.slice(2);
       if (args[0] === '--version') console.log('fixture-version');
+      else if (args[0] === 'wait') { console.log(process.pid); setTimeout(() => process.exit(), 6000); }
       else if (args[0] === 'fail') { console.log('partial output'); process.exitCode = 1; }
       else if (args[0] !== 'empty') console.log(JSON.stringify({args, input: require('node:fs').readFileSync(0, 'utf8')}));
     `);
@@ -69,4 +71,27 @@ test('do not treat empty or failed dsh output as a successful model response', a
   request.credentials.dshArgsTemplate = 'fail';
   await assert.rejects(runDshCliDriver(request), /退出码 1/);
   await assert.rejects(runDshCliDriver({ ...request, signal: AbortSignal.abort() }), { name: 'AbortError' });
+});
+
+test('stopping dsh also stops the process behind its launcher', async context => {
+  const { request } = fixture(context);
+  request.credentials.dshArgsTemplate = 'wait';
+  const controller = new AbortController();
+  let workerPid = 0;
+  await assert.rejects(runDshCliDriver({
+    ...request, signal: controller.signal,
+    onDelta: text => {
+      workerPid = Number(text.trim());
+      controller.abort();
+    },
+  }), /cancelled|aborted/i);
+  assert.ok(Number.isInteger(workerPid) && workerPid > 0);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try { process.kill(workerPid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    await delay(50);
+  }
+  assert.fail('dsh worker is still running after stop');
 });

@@ -1,8 +1,21 @@
+import { execFile, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const defaultPython = process.platform === 'win32' ? 'python' : 'python3';
+
+export function stopCliProcess(child: ChildProcess): void {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform !== 'win32') {
+    child.kill();
+    return;
+  }
+  const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => {
+    if (error && child.exitCode === null && child.signalCode === null) child.kill();
+  });
+}
 
 export function shellCommand(command: string, platform = process.platform): [string, string[]] {
   return platform === 'win32'
