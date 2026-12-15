@@ -2479,7 +2479,7 @@ async function testMilestoneFiveRemoteMergeDiscardAndUsage(): Promise<void> {
     }
     try {
       assert.ok(fs.lstatSync(link).isSymbolicLink());
-      assert.equal(fs.realpathSync(link), fs.realpathSync(outside));
+      assert.equal(fs.realpathSync.native(link), fs.realpathSync.native(outside));
       await assert.rejects(orchestrator.discardRunFile(runId, 'linked-folder/outside.txt'), /链接/);
       assert.equal(read(outside, 'outside.txt'), '安全边界\n');
     } finally {
@@ -2876,7 +2876,7 @@ async function testClaudeCliAndSdkFallback(): Promise<void> {
     const throughCli = await invokeRoleAgent(opts);
     const result = JSON.parse(throughCli.finalText);
     assert.equal(result.prompt, '只读审计\n\n---\n\n查看工程质量');
-    assert.equal(result.cwd.toLowerCase(), root.toLowerCase());
+    assert.equal(fs.realpathSync.native(result.cwd), fs.realpathSync.native(root));
     assert.deepEqual(result.args.slice(0, 7),
       ['-p', '--output-format', 'json', '--model', 'claude-opus-5-5', '--effort', 'high']);
     assert.equal(result.args[result.args.indexOf('--tools') + 1], 'Read,Glob,Grep');

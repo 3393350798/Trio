@@ -85,7 +85,7 @@ test('CLI receives one stdin turn; only a complete successful result counts', as
   const result = await call();
   const output = JSON.parse(result.finalText);
   assert.deepEqual(output.prompt, { event: 'user', message: { content: ctx.systemPrompt + '\n\n---\n\n' + ctx.userPrompt } });
-  assert.equal(output.cwd.toLowerCase(), ctx.cwd.toLowerCase());
+  assert.equal(fs.realpathSync.native(output.cwd), fs.realpathSync.native(ctx.cwd));
   assert.equal(output.args[output.args.indexOf('--model') + 1], ctx.modelId);
   assert.deepEqual(tools, ['view_file']);
   assert.equal(result.usage?.totalTokens, 120);
