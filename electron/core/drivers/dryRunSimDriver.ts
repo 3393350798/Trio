@@ -287,7 +287,7 @@ async function simulateRoleTurn(
           solBackendTasks: ['实现 backend/service.ts 核心任务优先级计算与边界防护'],
           algorithmAuditFocus: ['优先级打分算法的空输入退化处理、数值溢出边界与线性复杂度保证'],
           acceptanceChecklist: ['核心任务接口契约一致，边界防护与验证命令通过'],
-          verificationCommands: ['node -e "console.log(\'smoke verification ok\')"'],
+          verificationCommands: ['git rev-parse --is-inside-work-tree', 'echo "smoke verification ok"'],
         },
       ],
       globalRisksAndInvariants: [
