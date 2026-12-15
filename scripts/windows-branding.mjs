@@ -3,37 +3,43 @@ import path from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit';
 
-function writeBitmap(outputPath, svg) {
+export function renderInstallerBitmap(svg) {
   const image = new Resvg(svg).render();
   const { width, height, pixels } = image;
-  const bitmap = Buffer.alloc(54 + pixels.length);
+  const pixelOffset = 54;
+  const bitmap = Buffer.alloc(pixelOffset + pixels.length);
   bitmap.write('BM');
   bitmap.writeUInt32LE(bitmap.length, 2);
-  bitmap.writeUInt32LE(54, 10);
+  bitmap.writeUInt32LE(pixelOffset, 10);
   bitmap.writeUInt32LE(40, 14);
   bitmap.writeInt32LE(width, 18);
-  bitmap.writeInt32LE(-height, 22);
+  bitmap.writeInt32LE(height, 22);
   bitmap.writeUInt16LE(1, 26);
   bitmap.writeUInt16LE(32, 28);
-  for (let offset = 0; offset < pixels.length; offset += 4) {
-    bitmap[54 + offset] = pixels[offset + 2];
-    bitmap[55 + offset] = pixels[offset + 1];
-    bitmap[56 + offset] = pixels[offset];
-    bitmap[57 + offset] = 255;
+  const stride = width * 4;
+  let target = pixelOffset;
+  for (let row = height - 1; row >= 0; row--) {
+    for (let source = row * stride; source < (row + 1) * stride; source += 4) {
+      bitmap[target++] = pixels[source + 2];
+      bitmap[target++] = pixels[source + 1];
+      bitmap[target++] = pixels[source];
+      bitmap[target++] = 255;
+    }
   }
-  fs.writeFileSync(outputPath, bitmap);
+  return bitmap;
 }
 
 export function buildInstallerArtwork(outputDir) {
   const logo = `data:image/png;base64,${fs.readFileSync('dist-electron/trio.png', 'base64')}`;
   const wizard = fs.readFileSync('resources/wizard.svg', 'utf8').replace('trio.png', logo);
-  writeBitmap(path.join(outputDir, 'wizard.bmp'), wizard);
-  writeBitmap(path.join(outputDir, 'header.bmp'), `
+  const header = `
     <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="300" height="114" viewBox="0 0 150 57">
       <rect width="150" height="57" fill="white"/>
       <image x="54" y="11" width="35" height="35" xlink:href="${logo}"/>
       <text x="95" y="36" font-family="Segoe UI" font-weight="700" font-size="21" fill="#191921">Trio</text>
-    </svg>`);
+    </svg>`;
+  fs.writeFileSync(path.join(outputDir, 'wizard.bmp'), renderInstallerBitmap(wizard));
+  fs.writeFileSync(path.join(outputDir, 'header.bmp'), renderInstallerBitmap(header));
 }
 
 export function brandExecutable(exePath, version, outputDir) {
