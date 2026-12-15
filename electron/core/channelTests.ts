@@ -6,6 +6,7 @@ export const CHANNEL_GROUPS = [
 ] as const;
 
 export type ChannelId = typeof CHANNEL_GROUPS[number]['api' | 'cli'];
+export const CHANNEL_TEST_CONCURRENCY = 3;
 
 export interface ChannelTestResult {
   status: 'passed' | 'failed' | 'skipped' | 'cancelled';

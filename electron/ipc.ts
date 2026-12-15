@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import { BrowserWindow, dialog, ipcMain, net, shell } from 'electron';
 import { installAgyCli, probeAntigravity, resolveAgyCli } from './core/antigravity.ts';
 import { probeDshCli } from './core/dsh.ts';
+import { testChannel } from './core/channelProbe.ts';
+import { CHANNEL_TEST_CONCURRENCY, type ChannelId, type ChannelTestResult } from './core/channelTests.ts';
 import { cliLaunch } from './core/platform.ts';
 import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
 import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
@@ -210,6 +212,7 @@ export async function probeAllClis(db: HubDatabase): Promise<CliToolStatus[]> {
 export function registerIpcHandlers(params: {
   db: HubDatabase;
   orchestrator: ControlPlaneOrchestrator;
+  agyBridgeScriptPath: string;
   getWindow: () => BrowserWindow | null;
   isSmokeTest?: boolean;
   remoteController: QqInboundRemoteController;
@@ -367,6 +370,40 @@ export function registerIpcHandlers(params: {
   ipcMain.handle('hub:list-local-models', (_event, url: string, key?: string) => listLocalModels(url, key));
   ipcMain.handle('hub:probe-clis', async () => {
     return probeAllClis(db);
+  });
+
+  const checks = new Map<ChannelId, AbortController>();
+  const cancelChecks = () => {
+    for (const controller of checks.values()) controller.abort();
+    checks.clear();
+  };
+  ipcMain.handle('hub:cancel-channel-tests', event => {
+    if (event.sender === getWindow()?.webContents && event.senderFrame === event.sender.mainFrame) cancelChecks();
+  });
+  ipcMain.handle('hub:test-channel', async (event, id: ChannelId, draft: AppPersistedConfig['credentials']): Promise<ChannelTestResult> => {
+    const contents = getWindow()?.webContents;
+    if (!contents || event.sender !== contents || event.senderFrame !== contents.mainFrame) {
+      throw new Error('当前窗口不允许测试通道。');
+    }
+    if (checks.has(id) || checks.size >= CHANNEL_TEST_CONCURRENCY) {
+      return { status: 'skipped', elapsedMs: 0, message: '已有测试进行中，请稍后重试' };
+    }
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    checks.set(id, controller);
+    contents.once('destroyed', stop);
+    try {
+      if (isSmokeTest) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        return { status: controller.signal.aborted ? 'cancelled' : 'skipped', elapsedMs: 0, message: '离线验收，不请求模型' };
+      }
+      return await testChannel(id, draft, params.agyBridgeScriptPath, controller.signal);
+    } catch {
+      return { status: 'failed', elapsedMs: 0, message: '无法测试，请检查当前通道配置' };
+    } finally {
+      contents.off('destroyed', stop);
+      if (checks.get(id) === controller) checks.delete(id);
+    }
   });
 
   let agyBusy = false;
@@ -782,6 +819,7 @@ export function registerIpcHandlers(params: {
   });
 
   return () => {
+    cancelChecks();
     orchestrator.off('run_updated', onRunUpdated);
     orchestrator.off('telemetry', onTelemetry);
     orchestrator.off('attention_needed', onAttentionNeeded);

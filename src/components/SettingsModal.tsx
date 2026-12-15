@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { LocalModelSettings } from './LocalModelSettings';
+import { ChannelTestPanel } from './ChannelTestPanel';
 import { UpdatePanel } from './UpdatePanel';
 import type { UpdateState } from '../../electron/core/updater.ts';
 import {
@@ -43,6 +44,7 @@ import type {
 } from '../types/ipc';
 
 interface SettingsModalProps {
+  builtinModels: ModelSpec[];
   update?: UpdateState;
   onToggleSwitch: (key: keyof AutomationSwitches, value: boolean | number) => void;
   cliStatuses: CliToolStatus[];
@@ -108,7 +110,7 @@ function parseFilePaths(raw: string): string[] {
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
-  config, cliStatuses, initialTab = 'channels', onSave, onNotificationSettingsSaved,
+  config, builtinModels, cliStatuses, initialTab = 'channels', onSave, onNotificationSettingsSaved,
   onClose, onToggleSwitch, update
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -569,6 +571,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
           {activeTab === 'channels' && (
             <>
+              <ChannelTestPanel credentials={creds} models={builtinModels} />
               <div className="space-y-3">
                 <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-200">
                   <Terminal className="w-3.5 h-3.5 text-zinc-400" />

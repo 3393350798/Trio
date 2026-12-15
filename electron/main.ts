@@ -250,6 +250,7 @@ function startApplication(): void {
   const cleanupHub = registerIpcHandlers({
     db,
     orchestrator,
+    agyBridgeScriptPath: resolveBridgeScriptPath(),
     getWindow: () => mainWindow,
     remoteController,
     desktopToastManager,

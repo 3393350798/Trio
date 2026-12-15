@@ -49,6 +49,34 @@ export function workflowSmokeScript(): string {
       !settings().innerText.includes('7 节点模型编排矩阵'), 'legacy settings present');
     check(settings().querySelector('[data-settings-tab="channels"][aria-pressed="true"]') &&
       settings().innerText.includes('本地 CLI / SDK 路径'), 'channels tab is not the default');
+    const checks = settings().querySelector('[aria-label="通道测试"]');
+    check(checks && !checks.querySelector('[data-channel]') && typeof window.aiHub.cancelChannelTests === 'function',
+      'connection tests should be collapsed and idle');
+    click('[aria-expanded="false"]', checks);
+    await wait(() => checks.querySelectorAll('[data-result="idle"]').length === 8, 'missing API or CLI channel tests');
+    click('[data-channel="deepseek"]', checks);
+    await wait(() => checks.querySelector('[data-channel="deepseek"][data-result="skipped"]') &&
+      checks.querySelectorAll('[data-result="idle"]').length === 7, 'single offline test triggered other channels');
+    clickText('一键测试全部通道', checks);
+    await wait(() => checks.querySelectorAll('[data-result="running"]').length === 3 &&
+      checks.querySelectorAll('[data-result="queued"]').length === 5, 'batch did not limit concurrency');
+    clickText('停止测试', checks);
+    await wait(() => checks.querySelectorAll('[data-result="cancelled"]').length === 8, 'batch did not cancel');
+    click('[data-channel="deepseek"]', checks);
+    await wait(() => checks.querySelector('[data-channel="deepseek"][data-result="skipped"]') &&
+      checks.querySelectorAll('[data-result="cancelled"]').length === 7, 'cancelled batch interfered with single retry');
+    clickText('一键测试全部通道', checks);
+    await wait(() => checks.querySelectorAll('[data-result="skipped"]').length === 8 && checks.innerText.includes('跳过 8'),
+      'offline channel batch or summary failed');
+    const keyField = settings().querySelector('input[placeholder="sk-..."]');
+    const savedKey = (await config()).credentials.openaiApiKey;
+    writeText(keyField, 'offline-test-draft');
+    await wait(() => checks.querySelectorAll('[data-result="idle"]').length === 8, 'stale channel results after draft edit');
+    click('[data-channel="openai"]', checks);
+    await wait(() => checks.querySelector('[data-channel="openai"][data-result="skipped"]'), 'retest did not finish');
+    check((await config()).credentials.openaiApiKey === savedKey, 'testing persisted draft credentials');
+    writeText(keyField, savedKey);
+    click('[aria-expanded="true"]', checks);
     const agyMode = settings().querySelector('select[aria-label="Antigravity 通道"]');
     check(settings().querySelector('#dsh-path') && settings().innerText.includes('DeepSeek Harness · dsh （自动检测）'), 'dsh auto detection missing');
     const agyPath = () => settings().querySelector('input[aria-label="Antigravity CLI 路径"]');

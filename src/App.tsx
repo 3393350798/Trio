@@ -785,6 +785,7 @@ export const App: React.FC = () => {
       {/* Credentials & Custom Models Settings Modal */}
       {settingsOpen && config && (
         <SettingsModal
+          builtinModels={allModels}
           initialTab={settingsOpen}
           update={update}
           config={config}
