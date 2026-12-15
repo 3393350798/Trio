@@ -310,9 +310,22 @@ export function workflowSmokeScript(): string {
     }, 'imported graph was not activated');
     check(!canvas(), 'import switched away from the dialogue view');
 
-    const instruction = '烟雾验收：从对话启动已选节点工作流';
+    const instruction = '[SIM_SLOW_TURN] 烟雾验收：从对话启动已选节点工作流';
     writeText(document.querySelector('textarea[aria-label="任务指令"]'), instruction);
     await wait(() => document.querySelector('[data-launch-draft-workflow]:not(:disabled)'), 'dialogue launch disabled');
+    click('[data-launch-draft-workflow]');
+    const stopButton = await wait(() => document.querySelector('button[aria-label="停止任务"]'), 'stop button missing', 500);
+    const composer = stopButton.closest('[aria-label="对话输入框"]');
+    const draft = composer?.querySelector('textarea');
+    check(draft && !composer.querySelector('[aria-label="加入队列"]'), 'stop did not replace empty composer send');
+    writeText(draft, '保留未发送的草稿');
+    await wait(() => composer.querySelector('[aria-label="加入队列"]:not(:disabled)') &&
+      composer.querySelector('[aria-label="停止任务"]') && composer.innerText.includes('立即插话'), 'stop conflicts with queue actions');
+    click('button[aria-label="停止任务"]', composer);
+    await wait(() => !composer.querySelector('[aria-label="停止任务"]') &&
+      document.querySelector('header')?.innerText.includes('继续'), 'stop did not pause the workflow');
+    check(draft.value === '保留未发送的草稿', 'stop discarded the draft');
+    writeText(draft, '');
     const launched = await new Promise((resolve, reject) => {
       let lastStatus = 'awaiting creation';
       const stop = window.aiHub.onRunUpdated((run) => {
@@ -327,7 +340,7 @@ export function workflowSmokeScript(): string {
       const timer = setTimeout(() => {
         stop(); reject(new Error('Dialogue graph timed out: ' + lastStatus));
       }, 60000);
-      click('[data-launch-draft-workflow]');
+      clickText('继续', document.querySelector('header'));
     });
     check(launched.executionMode === 'workflow_graph' && launched.workflowGraph?.id === imported.id &&
       launched.nodeStates?.neon?.status === 'passed' && launched.status === 'ready_to_merge', 'dialogue did not run the selected graph');

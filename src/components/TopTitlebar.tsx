@@ -20,7 +20,7 @@ interface TopTitlebarProps {
   onToggleSidebar: () => void;
   onToggleInspector: () => void;
   onOpenBudgetInspector: () => void;
-  onPauseRun: () => void;
+  onPauseRun?: () => void;
   onResumeRun: () => void;
   onMergeRun: () => void;
   onRevertRun: () => void;
@@ -112,7 +112,7 @@ export const TopTitlebar: React.FC<TopTitlebarProps> = ({
           </button>
         )}
 
-        {isRunning && (
+        {isRunning && onPauseRun && (
           <button
             type="button"
             onClick={onPauseRun}

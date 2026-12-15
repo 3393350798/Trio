@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Square,
   Terminal,
   Undo2,
   Wrench,
@@ -59,6 +60,7 @@ interface ThreadTimelineProps {
   ) => void;
   onMergeRun: () => void;
   onRevertRun: () => void;
+  onStopRun: () => void;
   onSendMessage: (payload: Parameters<AiHubApi['sendRunMessage']>[1]) => Promise<boolean>;
   onUpdateQueuedMessage: (messageId: string, patch: Parameters<AiHubApi['updateQueuedMessage']>[2]) => Promise<boolean>;
   onRemoveQueuedMessage: (messageId: string) => Promise<boolean>;
@@ -79,6 +81,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
   onResolveArbitration,
   onMergeRun,
   onRevertRun,
+  onStopRun,
   onSendMessage,
   onUpdateQueuedMessage,
   onRemoveQueuedMessage,
@@ -200,6 +203,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
   const isMidRunQueueMode = isRunning || run.status === 'waiting_plan_approval';
   const queue = run.pendingQueue ?? [];
   const canSendFollowUp = !submittingFollowUp && Boolean(followUpPrompt.trim());
+  const showSendActions = !isRunning || Boolean(followUpPrompt.trim()) || submittingFollowUp;
   const composerPlaceholder = run.status === 'waiting_plan_approval'
     ? '方案待确认：输入补充指令…（Enter 加入队列，Ctrl+Shift+Enter 立即反馈并重规划）'
     : isRunning
@@ -1103,7 +1107,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
                 </ol>
               </section>
             )}
-            <div className="relative rounded-2xl bg-[#18181c] border border-white/[0.09] focus-within:border-white/20 shadow-xl shadow-black/40 p-2.5 transition-colors">
+            <div role="group" aria-label="对话输入框" className="relative rounded-2xl bg-[#18181c] border border-white/[0.09] focus-within:border-white/20 shadow-xl shadow-black/40 p-2.5 transition-colors">
               <AtFileAutocompletePopover
                 open={followUpCtx.isAutocompleteOpen}
                 query={followUpCtx.activeQuery}
@@ -1141,7 +1145,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
                 className="w-full bg-transparent text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-500 resize-none focus:outline-none px-1 py-0.5"
               />
 
-              <div className="mt-2 pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
+              <div className="mt-2 pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1 min-w-0">
                   <ComposerAttachActions
                     hasRepo={Boolean(run.repoPath?.trim())}
@@ -1154,14 +1158,14 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
                   />
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
-                {isMidRunQueueMode && (
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                {showSendActions && isMidRunQueueMode && (
                   <button type="button" disabled={!canSendFollowUp} onClick={() => void handleSendFollowUp('steer')}
                     title="立即插话 (Ctrl+Shift+Enter)" className="inline-flex h-7 items-center gap-1 rounded-full border border-amber-400/25 px-2.5 text-xs text-amber-300 hover:bg-amber-400/10 disabled:opacity-30">
                     <Zap className="h-3.5 w-3.5" />立即插话
                   </button>
                 )}
-                <button
+                {showSendActions && <button
                   type="button"
                   onClick={() => void handleSendFollowUp('queue')}
                   disabled={!canSendFollowUp}
@@ -1175,7 +1179,13 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
                     <ArrowUp className="w-3.5 h-3.5 stroke-[2.25]" />
                   )}
                   {isMidRunQueueMode && '加入队列'}
-                </button>
+                </button>}
+                {isRunning && (
+                  <button type="button" onClick={onStopRun} aria-label="停止任务" title="停止当前任务，保留进度以便继续"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-colors hover:bg-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400">
+                    <Square className="h-3.5 w-3.5" fill="currentColor" aria-hidden="true" />
+                  </button>
+                )}
                 </div>
               </div>
             </div>

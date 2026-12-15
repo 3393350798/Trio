@@ -398,6 +398,9 @@ export const App: React.FC = () => {
     },
     [],
   );
+  const handleStopRun = () => {
+    if (activeRun) void applyMessageAction(() => window.aiHub.pauseRun(activeRun.id), '停止任务失败');
+  };
   const handleSendMessage = (runId: string, payload: Parameters<AiHubApi['sendRunMessage']>[1]) =>
     applyMessageAction(() => window.aiHub.sendRunMessage(runId, payload), '发送消息失败');
   const handleUpdateQueuedMessage = (runId: string, id: string, patch: Parameters<AiHubApi['updateQueuedMessage']>[2]) =>
@@ -556,7 +559,7 @@ export const App: React.FC = () => {
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
         onOpenBudgetInspector={() => openInspectorOn('nodes')}
-        onPauseRun={() => activeRun && void window.aiHub.pauseRun(activeRun.id)}
+        onPauseRun={view === 'canvas' ? handleStopRun : undefined}
         onResumeRun={() => activeRun && void window.aiHub.resumeRun(activeRun.id)}
         onMergeRun={() =>
           activeRun &&
@@ -697,6 +700,7 @@ export const App: React.FC = () => {
                     .catch((e) => setBanner({ kind: 'error', text: `合并失败：${String(e)}` }))
                 }
                 onRevertRun={() => void handleRevertRun(activeRun.id)}
+                onStopRun={handleStopRun}
                 onSendMessage={(payload) => handleSendMessage(activeRun.id, payload)}
                 onUpdateQueuedMessage={(id, patch) => handleUpdateQueuedMessage(activeRun.id, id, patch)}
                 onRemoveQueuedMessage={(id) => handleRemoveQueuedMessage(activeRun.id, id)}

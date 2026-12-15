@@ -232,7 +232,7 @@ export function registerIpcHandlers(params: {
   // Deduplicate automatic external notifications per (runId -> last notified status)
   const lastNotifiedRunStatus = new Map<string, string>();
   const lastDesktopToastKey = new Map<string, string>();
-  const activeToastStatuses = new Set(['queued', 'planning', 'executing_round', 'cross_reviewing', 'final_auditing']);
+  const activeRunStatuses = new Set(['queued', 'planning', 'executing_round', 'cross_reviewing', 'final_auditing']);
   const terminalToastStatuses = new Set(['ready_to_merge', 'completed_merged', 'failed']);
 
   const dispatchDesktopToast = (payload: DesktopToastPayload, opts?: {
@@ -252,7 +252,7 @@ export function registerIpcHandlers(params: {
     sendToRenderer('hub:run-updated', run);
 
     if (isSmokeTest) return;
-    if (activeToastStatuses.has(run.status)) lastDesktopToastKey.delete(run.id);
+    if (activeRunStatuses.has(run.status)) lastDesktopToastKey.delete(run.id);
     if (terminalToastStatuses.has(run.status)) {
       const ready = run.status === 'ready_to_merge';
       const failed = run.status === 'failed';
@@ -590,6 +590,8 @@ export function registerIpcHandlers(params: {
   );
 
   ipcMain.handle('hub:pause-run', (_event, runId: string) => {
+    const run = db.getRun(runId);
+    if (run && !activeRunStatuses.has(run.status)) return run;
     return orchestrator.pauseRun(runId);
   });
 
