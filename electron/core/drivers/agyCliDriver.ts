@@ -39,7 +39,9 @@ export function runAgyCli(ctx: DriverInvokeContext, cli: string): Promise<Driver
       if (event?.event === 'result') result = event.result;
       const step = event?.step_update;
       if (step?.step_type === 'tool' && step.state === 'DONE' && typeof step.tool_name === 'string') {
-        ctx.onToolCall?.(step.tool_name, '');
+        const file = step.tool_input?.path ?? step.tool_args?.path ?? step.args?.path;
+        const detail = step.tool_name === 'read_file' && typeof file === 'string' ? file.trim() : '';
+        ctx.onToolCall?.(step.tool_name, detail);
       }
     });
     child.stderr.setEncoding('utf8').on('data', text => { diagnostics = (diagnostics + text).slice(-1500); });

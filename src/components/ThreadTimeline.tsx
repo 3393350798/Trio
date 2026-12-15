@@ -32,6 +32,7 @@ import {
 import {
   activeReviewReports,
   getRepoBasename,
+  isVisibleTimelineEvent,
   REVIEWER_BADGES,
   REVIEWER_BY_SLOT,
   InspectorTab,
@@ -74,7 +75,7 @@ interface ThreadTimelineProps {
 
 export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
   run,
-  events,
+  events: rawEvents,
   workflowName,
   onOpenWorkflowSplit,
   onApprovePlan,
@@ -92,6 +93,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
   onDismissSopSuggestion,
   onUpgradeSopVersion,
 }) => {
+  const events = React.useMemo(() => rawEvents.filter(isVisibleTimelineEvent), [rawEvents]);
   const [planFeedback, setPlanFeedback] = useState('');
   const [replanMode, setReplanMode] = useState(false);
   const [arbGuidance, setArbGuidance] = useState('');

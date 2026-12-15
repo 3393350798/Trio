@@ -5,7 +5,17 @@ import type {
   ReviewFinding,
   RoleSlotId,
   RunStatus,
+  TelemetryEvent,
 } from '../types/ipc';
+
+export function isVisibleTimelineEvent(event: Pick<TelemetryEvent, 'kind' | 'title' | 'content'>): boolean {
+  if (event.kind !== 'tool_call') return true;
+  const content = event.content.trim();
+  const inline = /^read_?file\s*(?:[:：]\s*([\s\S]*))?$/i.exec(content);
+  if (!inline && !/(?:^|[:：]\s*)read_?file\s*[:：]?$/i.test(event.title.trim())) return true;
+  const detail = inline ? inline[1]?.trim() : content;
+  return Boolean(detail && !/^(?:\{\s*\}|\[\s*\]|null|undefined|""|\{\s*"path"\s*:\s*"\s*"\s*\})$/i.test(detail));
+}
 
 export const THINKING_LEVEL_PRESETS = [
   'none',

@@ -10,6 +10,7 @@ import { downloadAgyCli, probeAntigravity, selectAgyCli } from '../electron/core
 import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
 import { runAntigravityBridgeDriver } from '../electron/core/drivers/agyBridgeDriver.ts';
 import { agyArguments } from '../electron/core/drivers/agyCliDriver.ts';
+import { isVisibleTimelineEvent } from '../src/constants/ui.ts';
 import type { DriverInvokeContext } from '../electron/core/drivers/codexCliDriver.ts';
 
 function folder(context: TestContext) {
@@ -52,6 +53,18 @@ test('read-only requests deny edits and commands; scoped writes still deny comma
   assert.ok(permissions().includes('command(*)'));
 });
 
+test('hide empty read_file cards in graph and legacy timelines without hiding errors or real paths', () => {
+  const visible = (content: string, title = 'Carbon 顶层规划') => isVisibleTimelineEvent({ kind: 'tool_call', title, content });
+  assert.equal(visible('read_file:  '), false);
+  assert.equal(visible('read_file: {"path":""}'), false);
+  assert.equal(visible('{}', 'Carbon 探查仓库: read_file'), false);
+  assert.equal(visible('read_file: src/App.tsx'), true);
+  assert.equal(visible('{"path":"说明.md"}', 'Carbon 探查仓库: read_file'), true);
+  assert.equal(visible('read_file: File not found'), true);
+  assert.equal(visible('list_directory: '), true);
+  assert.equal(isVisibleTimelineEvent({ kind: 'error', title: 'read_file', content: '' }), true);
+});
+
 test('CLI receives one stdin turn; only a complete successful result counts', async context => {
   const ctx = request(folder(context));
   const fixture = path.join(ctx.cwd, 'fixture.cjs');
@@ -61,6 +74,7 @@ test('CLI receives one stdin turn; only a complete successful result counts', as
     const args = process.argv.slice(2);
     const response = JSON.stringify({prompt, args, cwd: process.cwd()});
     console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_name:'view_file'}}));
+    console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_name:'read_file',tool_input:{path:'src/App.tsx'}}}));
     const usage = {input_tokens:100,output_tokens:20,cache_read_tokens:40,thinking_tokens:3,total_tokens:120};
     const status = process.env.FIXTURE_STATUS || 'SUCCESS';
     if (status !== 'EMPTY') console.log(JSON.stringify({event:'result',result:{response,status,usage,error:'authentication required'}}));
@@ -81,13 +95,13 @@ test('CLI receives one stdin turn; only a complete successful result counts', as
     return runAntigravityBridgeDriver(ctx, 'missing-bridge');
   };
   const tools: string[] = [];
-  ctx.onToolCall = name => tools.push(name);
+  ctx.onToolCall = (name, detail) => tools.push([name, detail].filter(Boolean).join(': '));
   const result = await call();
   const output = JSON.parse(result.finalText);
   assert.deepEqual(output.prompt, { event: 'user', message: { content: ctx.systemPrompt + '\n\n---\n\n' + ctx.userPrompt } });
   assert.equal(fs.realpathSync.native(output.cwd), fs.realpathSync.native(ctx.cwd));
   assert.equal(output.args[output.args.indexOf('--model') + 1], ctx.modelId);
-  assert.deepEqual(tools, ['view_file']);
+  assert.deepEqual(tools, ['view_file', 'read_file: src/App.tsx']);
   assert.equal(result.usage?.totalTokens, 120);
   assert.equal(result.usage?.cachedInputTokens, 40);
   await assert.rejects(call({ FIXTURE_STATUS: 'ERROR' }), /请在.*登录/);
