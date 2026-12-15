@@ -44,7 +44,9 @@ export async function runClaudeCliDriver(ctx: DriverInvokeContext): Promise<Driv
   const effort = ctx.thinkingLevel === 'ultra' ? 'max'
     : ctx.thinkingLevel === 'minimal' ? 'low' : ctx.thinkingLevel;
   if (['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) args.push('--effort', effort);
-  if (!ctx.writable) {
+  if (ctx.connectivityTest) {
+    args.push('--safe-mode', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', '');
+  } else if (!ctx.writable) {
     args.push('--safe-mode', '--strict-mcp-config', '--permission-mode', 'dontAsk',
       '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep');
   } else {
@@ -70,11 +72,11 @@ export async function runClaudeCliDriver(ctx: DriverInvokeContext): Promise<Driv
   let spawnArgs = args;
   const windowsShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable);
   if (windowsShim) {
-    if (/[%!"\r\n]/.test(executable) || args.some((arg) => !/^[a-z0-9_.:,/@-]+$/i.test(arg))) {
+    if (/[%!"\r\n]/.test(executable) || args.some((arg) => !/^[a-z0-9_.:,/@-]*$/i.test(arg))) {
       throw new Error('Claude CLI 参数与 Windows 批处理启动器不兼容，请配置 Claude 原生可执行文件。');
     }
     bin = 'cmd.exe';
-    spawnArgs = ['/d', '/s', '/c', '""' + executable + '" ' + args.join(' ') + '"'];
+    spawnArgs = ['/d', '/s', '/c', '""' + executable + '" ' + args.map(arg => arg || '""').join(' ') + '"'];
   }
   return new Promise((resolve, reject) => {
     const child = spawn(bin, spawnArgs, {

@@ -30,6 +30,7 @@ export interface DriverInvokeContext {
   allowedWritePrefixes?: string[];
   blockedWritePrefixes?: string[];
   ephemeralCleanRoom?: boolean;
+  connectivityTest?: boolean;
   resumeSessionId?: string;
   attachments?: ImageAttachment[];
   credentials: GlobalCredentials;
@@ -225,7 +226,7 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
       }
       cleanupTemps();
       const finalText = (fileText || streamedAgentMsg).trim();
-      if (code !== 0 && !finalText) {
+      if (code !== 0 && (ctx.connectivityTest || !finalText)) {
         reject(
           new Error(
             `Codex CLI 退出码 ${code}。\n${stderrBuf.slice(-2000) || '请检查模型名称或切换为 API 通道。'}`,

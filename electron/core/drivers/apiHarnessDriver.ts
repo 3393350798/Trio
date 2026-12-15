@@ -11,6 +11,16 @@ import {
 
 const MAX_TOOL_TURNS = 24;
 
+async function requestModel(ctx: DriverInvokeContext, endpoint: string, options: RequestInit) {
+  if (!ctx.connectivityTest) return fetch(endpoint, options);
+  const response = await fetch(endpoint, { ...options, redirect: 'manual' });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return response;
+}
+
 interface OpenAiMessage {
   role?: string;
   content?: string | null;
@@ -171,6 +181,7 @@ async function dispatchHarnessTool(
   toolName: string,
   parsedArgs: Record<string, unknown>,
 ): Promise<{ result: string; isError?: boolean }> {
+  if (ctx.connectivityTest) throw new Error('Unexpected probe tool call');
   if (toolName.startsWith('mcp__')) {
     return mcpManager.callTool(ctx.mcpServers || [], toolName, parsedArgs);
   }
@@ -326,7 +337,7 @@ async function runAnthropicNativeLoop(
     ? { thinking: { type: 'adaptive' }, output_config: { effort } }
     : {};
   for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
-    const request = (options: object) => fetch(endpoint, {
+    const request = (options: object) => requestModel(ctx, endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -335,8 +346,8 @@ async function runAnthropicNativeLoop(
         Authorization: 'Bearer ' + apiKey,
       },
       body: JSON.stringify({
-        model: ctx.modelId, system: ctx.systemPrompt, max_tokens: 16_384,
-        messages, tools, stream: true, ...options,
+        model: ctx.modelId, system: ctx.systemPrompt, max_tokens: ctx.connectivityTest ? 256 : 16_384,
+        messages, tools: ctx.connectivityTest ? undefined : tools, stream: true, ...options,
       }),
       signal: ctx.signal,
     });
@@ -456,16 +467,17 @@ async function runOpenAiCompatibleLoop(
     };
 
     // Pass reasoning_effort directly (honoring xhigh / max / ultra / custom tiers); 400 fallback below strips it if unsupported
-    if (local && ctx.localTools === false) {
+    if (ctx.connectivityTest || (local && ctx.localTools === false)) {
       delete body.tools;
       delete body.tool_choice;
     }
+    if (ctx.connectivityTest) body[isDeepSeek ? 'max_tokens' : 'max_completion_tokens'] = 256;
     if (!local && trimmedThinking && trimmedThinking.toLowerCase() !== 'none') {
       body.reasoning_effort = trimmedThinking;
     }
 
     const usage = tracker ??= new UsageTracker();
-    const request = () => fetch(endpoint, {
+    const request = () => requestModel(ctx, endpoint, {
       method: 'POST',
       redirect: local ? 'error' : 'follow',
       headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
@@ -614,18 +626,19 @@ async function runGeminiNativeLoop(
         parts: [{ text: ctx.systemPrompt }],
       },
       contents,
-      tools: [
+      tools: ctx.connectivityTest ? undefined : [
         {
           functionDeclarations: toolDecls,
         },
       ],
       generationConfig: {
         thinkingConfig,
+        maxOutputTokens: ctx.connectivityTest ? 256 : undefined,
       },
     };
 
     const usage = tracker ??= new UsageTracker();
-    const request = (stream: boolean) => fetch(
+    const request = (stream: boolean) => requestModel(ctx,
       modelEndpoint + (stream ? ':streamGenerateContent?alt=sse&' : ':generateContent?') + 'key=' + encodeURIComponent(apiKey),
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctx.signal },
     );

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_CREDENTIALS } from '../electron/core/defaults.ts';
+import { testChannel } from '../electron/core/channelProbe.ts';
 import { probeDshCli, resolveDshCli } from '../electron/core/dsh.ts';
 import { runDshCliDriver } from '../electron/core/drivers/dshCliDriver.ts';
 
@@ -20,6 +21,12 @@ function fixture(context: TestContext) {
     fs.writeFileSync(script, `
       const args = process.argv.slice(2);
       if (args[0] === '--version') console.log('fixture-version');
+      else if (args[0] === 'connectivity') {
+        const fs = require('node:fs');
+        const isolated = fs.readdirSync('.').length === 0 && process.env.DSH_PERMISSION_MODE === 'read-only';
+        const matched = process.env.DEEPSEEK_API_KEY === 'draft' && process.env.DEEPSEEK_BASE_URL === 'https://example.invalid';
+        console.log(isolated && matched && fs.readFileSync(0, 'utf8').includes('TRIO_OK') ? 'TRIO_OK' : 'failed');
+      }
       else if (args[0] === 'wait') { console.log(process.pid); setTimeout(() => process.exit(), 6000); }
       else if (args[0] === 'fail') { console.log('partial output'); process.exitCode = 1; }
       else if (args[0] === 'missing') { console.error('dsh: MISSING_CREDENTIAL: llm-deepseek: fixture-detail'); process.exitCode = 1; }
@@ -82,6 +89,13 @@ test('distinguish missing headless credentials from a missing dsh launcher witho
     assert.doesNotMatch(error.message, /fixture-detail|未找到 DeepSeek CLI/);
     return true;
   });
+});
+
+test('channel test runs the chosen dsh from an empty directory with the draft key and endpoint', async context => {
+  const { request } = fixture(context);
+  const draft = { ...request.credentials, deepseekApiKey: 'draft', deepseekBaseUrl: 'https://example.invalid', dshArgsTemplate: 'connectivity' };
+  const result = await testChannel('dsh', draft, '', new AbortController().signal);
+  assert.equal(result.status, 'passed', result.message);
 });
 
 test('stopping dsh also stops the process behind its launcher', async context => {

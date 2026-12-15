@@ -97,7 +97,7 @@ export async function runAntigravityBridgeDriver(
 
     child.on('close', (code) => {
       ctx.signal?.removeEventListener('abort', onAbort);
-      if (bridgeError || (code !== 0 && !finalText.trim())) {
+      if (bridgeError || (code !== 0 && (ctx.connectivityTest || !finalText.trim()))) {
         reject(new Error(bridgeError || `Antigravity Bridge 退出码 ${code}: ${stderrBuf.slice(-1500)}`));
         return;
       }
