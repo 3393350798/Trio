@@ -1,54 +1,64 @@
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildInstallerArtwork } from './windows-branding.mjs';
+import { createRequire } from 'node:module';
+import { Resvg } from '@resvg/resvg-js';
+import { version, writeManifest } from './release-manifest.mjs';
 
-if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Requires Windows x64');
-const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Expected a stable x.y.z version');
+const platform = { win32: 'windows', linux: 'linux', darwin: 'macos' }[process.platform];
+if (!platform || !['x64', 'arm64'].includes(process.arch)) throw new Error('Unsupported build platform');
+const target = `${platform}-${process.arch}`;
 const release = path.resolve('release');
-const appDir = path.join(release, 'Trio');
-const base = `Trio-v${version}-windows-x64`;
-const files = fs.readdirSync(appDir, { recursive: true, withFileTypes: true })
-  .filter(entry => entry.isFile()).map(entry => path.relative(appDir, path.join(entry.parentPath, entry.name))).sort();
-if (files.some(file => !/^[\w. \\-]+$/.test(file))) throw new Error('Unexpected installer path');
-const folders = new Set();
-for (const file of files) {
-  for (let dir = path.dirname(file); dir !== '.'; dir = path.dirname(dir)) folders.add(dir);
-}
-const dirs = [...folders].sort();
-const macros = [
-  '!macro ReplaceFiles',
-  ...dirs.flatMap(dir => [`CreateDirectory "$INSTDIR\\${dir}"`, `CreateDirectory "$Stage\\old\\${dir}"`]),
-  ...files.map(file => `!insertmacro ReplaceOne "${file}"`),
-  '!macroend',
-  '!macro RestoreFiles',
-  ...files.map(file => `!insertmacro RestoreOne "${file}"`),
-  '!macroend',
-  '!macro RemoveFiles',
-  ...files.map(file => `Delete "$INSTDIR\\${file}"`),
-  ...dirs.reverse().map(dir => `RMDir "$INSTDIR\\${dir}"`),
-  '!macroend',
-];
-fs.writeFileSync(path.join(release, 'files.nsh'), macros.join('\r\n') + '\r\n');
-buildInstallerArtwork(release);
-execFileSync(process.env.MAKENSIS || 'makensis.exe', [
-  '/V2', '/INPUTCHARSET', 'UTF8', `/DVERSION=${version}`, `/DOUT=${release}`, 'scripts/installer.nsi',
-], { stdio: 'inherit' });
-execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-  `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
-  `$zip=Join-Path $PWD '${base}.zip'; if(Test-Path -LiteralPath $zip){ Remove-Item -LiteralPath $zip }; ` +
-  `[IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $PWD 'Trio'), $zip, 'Optimal', $true)`],
-{ cwd: release, stdio: 'inherit', windowsHide: true });
+const base = `Trio-v${version}-${target}`;
 
-const assets = [`${base}-setup.exe`, `${base}.zip`].map(name => {
-  const data = fs.readFileSync(path.join(release, name));
-  return { name, size: data.length, digest: `sha256:${createHash('sha256').update(data).digest('hex')}`,
-    browser_download_url: `https://github.com/3393350798/Trio/releases/download/v${version}/${name}` };
-});
-const manifest = { tag_name: `v${version}`, draft: false, prerelease: false,
-  body: process.env.TRIO_RELEASE_NOTES || '请在 GitHub 发布页查看此版本的更新说明。', assets };
-fs.writeFileSync(path.join(release, 'latest.json'), JSON.stringify(manifest, null, 2) + '\n');
-fs.writeFileSync(path.join(release, 'SHA256SUMS.txt'), assets.map(asset => `${asset.digest.slice(7)}  ${asset.name}\n`).join(''));
-console.log('Windows release ready:', assets);
+if (process.platform === 'win32') {
+  await import('./build-windows.mjs');
+} else {
+  const require = createRequire(import.meta.url);
+  const { build, Platform, Arch } = require('electron-builder');
+  const desktop = process.platform === 'darwin' ? Platform.MAC : Platform.LINUX;
+  const runtime = path.resolve('node_modules/electron/dist');
+  if (!fs.existsSync(path.join(runtime, 'version'))) require('electron');
+  const pkg = require('../package.json');
+  if (fs.readFileSync(path.join(runtime, 'version'), 'utf8').trim().replace(/^v/, '') !== pkg.devDependencies.electron) {
+    throw new Error('Unexpected Electron runtime version. Run npm ci and retry.');
+  }
+  fs.mkdirSync(release, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(release, 'stage-'));
+  try {
+    const metadata = {
+      name: 'trio-desktop', productName: pkg.productName, version, license: pkg.license,
+      main: pkg.main, description: pkg.description, author: 'Trio contributors', desktopName: 'trio.desktop',
+      homepage: 'https://github.com/ZaneLiu114514/Trio',
+    };
+    fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify(metadata));
+    fs.cpSync('dist', path.join(stage, 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'dist-electron'));
+    for (const file of ['main.cjs', 'preload.cjs', 'trio.png']) {
+      fs.copyFileSync(path.join('dist-electron', file), path.join(stage, 'dist-electron', file));
+    }
+    const icon = path.join(release, 'icon.png');
+    fs.writeFileSync(icon, new Resvg(fs.readFileSync('resources/trio.svg'), {
+      fitTo: { mode: 'width', value: 1024 }, font: { loadSystemFonts: false },
+    }).render().asPng());
+    await build({
+      targets: desktop.createTarget(platform === 'macos' ? ['dmg', 'zip'] : ['AppImage', 'deb'], Arch[process.arch]),
+      publish: 'never',
+      config: {
+        appId: 'io.github.zaneliu114514.trio', productName: 'Trio',
+        electronDist: runtime, electronVersion: pkg.devDependencies.electron, npmRebuild: false,
+        directories: { app: stage, output: release }, artifactName: base + '.${ext}',
+        files: ['dist/**/*', 'dist-electron/**/*', 'package.json', '!node_modules/**/*'],
+        extraResources: [
+          { from: 'resources/agy_bridge.py', to: 'agy_bridge.py' },
+          { from: 'LICENSE', to: 'LICENSE-Trio.txt' },
+        ],
+        linux: { icon, executableName: 'trio', category: 'Development', syncDesktopName: true,
+          maintainer: 'Trio contributors <ZaneLiu114514@users.noreply.github.com>' },
+        mac: { icon, category: 'public.app-category.developer-tools', identity: '-' },
+      },
+    });
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+await writeManifest(release, [target]);

@@ -30,19 +30,7 @@ function cleanDirGracefully(dirPath) {
   } catch (err) {
     const code = err && typeof err === 'object' ? err.code : '';
     if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
-      console.warn(`[build-exe] ${dirPath} appears locked (${code}); checking for running ${exeName}...`);
-      if (process.platform === 'win32') {
-        try {
-          execFileSync('taskkill.exe', ['/F', '/IM', exeName], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-        } catch {
-          // Process may not be running or not killable; retry rmSync anyway
-        }
-        fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 350 });
-        return;
-      }
+      throw new Error(`Build output is in use: ${dirPath}. Close the preview and try again.`, { cause: err });
     }
     throw err;
   }
@@ -99,10 +87,11 @@ async function main() {
   fs.mkdirSync(appDir, { recursive: true });
   fs.copyFileSync(path.join(projectRoot, 'LICENSE'), path.join(appReleaseDir, 'LICENSE-Trio.txt'));
 
+  const { version, license } = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'));
   const minimalPkg = {
     name: 'ai-coding-control-plane',
     productName: 'Trio',
-    version: JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version,
+    version, license,
     main: 'dist-electron/main.cjs',
   };
   brandExecutable(targetExePath, minimalPkg.version, releaseRoot);
@@ -132,17 +121,6 @@ async function main() {
 
   console.log(`[build-exe] Creating Windows shortcut: ${shortcutPath}`);
   createWindowsShortcut(shortcutPath, targetExePath, appReleaseDir);
-
-  const legacyDir = path.resolve(releaseRoot, 'AI研发中台');
-  const legacyShortcut = path.join(projectRoot, 'AI研发中台.lnk');
-  try {
-    fs.rmSync(legacyShortcut, { force: true });
-    if (path.dirname(legacyDir) === releaseRoot && legacyDir !== appReleaseDir) {
-      fs.rmSync(legacyDir, { recursive: true, force: true });
-    }
-  } catch (err) {
-    console.warn('[build-exe] Legacy artifact cleanup skipped:', err.message);
-  }
 
   console.log('[build-exe] Packaging complete!');
   console.log(`  EXE: ${targetExePath}`);
