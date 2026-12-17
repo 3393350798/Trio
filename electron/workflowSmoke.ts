@@ -105,7 +105,7 @@ export function workflowSmokeScript(): string {
     await wait(() => updates.innerText.includes('检查未完成'), 'offline check failure missing');
     const guardrails = await wait(() => settings()?.querySelector('[aria-label="全局运行安全护栏"]'), 'system guardrails did not render');
     const failover = [...guardrails.querySelectorAll('label')]
-      .find((label) => label.textContent.includes('CLI/API 故障自动转移'))?.querySelector('input');
+      .find((label) => label.textContent.includes('自动判断时允许切换至备选通道'))?.querySelector('input');
     check(failover?.checked, 'default failover checkbox missing');
     failover.click();
     await wait(async () => (await config()).defaultSwitches.enableAutoFailover === false, 'guardrail was not saved');
@@ -379,6 +379,30 @@ export function workflowSmokeScript(): string {
     click('[data-workflow-node="coder"]', canvas());
     await wait(() => canvas()?.querySelector('.wf-details'), 'readonly node did not show runtime details');
     check(!editor() && !switchMenu(), 'readonly node opened an editing control');
+
+    const fixture = await window.aiHub.createRun({
+      instruction: '[SIM_PRIMARY_429] 烟雾验收：交付失败', repoPath: launched.repoPath,
+      topology: launched.topology, switches: launched.switches, roleBindings: launched.roleBindings,
+      workflowGraph: launched.workflowGraph,
+    });
+    const attention = await wait(() => [...document.querySelectorAll('main button')].find(button =>
+      button.innerText.includes('点击处理') && button.innerText.includes('烟雾验收')), 'missing pending task', 250);
+    attention.click();
+    const card = await wait(() => document.querySelector('main section [role="alert"]')?.closest('section'), 'missing failure card');
+    const remember = card.querySelector('input[type="checkbox"]');
+    check(remember && !remember.checked && card.innerText.includes('自动判断') && card.innerText.includes('重试原模型'),
+      'unsafe default or missing action');
+    remember.click();
+    await wait(() => remember.checked, 'remember choice disabled');
+    clickText('暂停任务', card);
+    await wait(async () => (await window.aiHub.getRun(fixture.id)).status === 'paused' &&
+      await window.aiHub.getFailurePolicy(fixture.repoPath) === 'pause' && !card.isConnected, 'pause did not persist');
+    click('header button[aria-label^="项目设置与记忆"]');
+    const policy = await wait(() => document.querySelector('select[aria-label="模型交付失败时"]:not(:disabled)'), 'project policy unavailable');
+    check(policy.value === 'pause', 'saved policy not shown');
+    policy.value = 'ask';
+    policy.dispatchEvent(new Event('change', { bubbles: true }));
+    await wait(async () => await window.aiHub.getFailurePolicy(fixture.repoPath) === 'ask', 'reset did not persist');
 
     return { tierCatalog: true, customNodeShare: true, canvasNavigation: true, settingsTabs: tabIds.length, nodes, edges, share, split: true, qqFile, drag: true, nodeEditor: true, dialogueRun: true };
   })()`;

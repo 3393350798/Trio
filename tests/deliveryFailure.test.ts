@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { HubDatabase } from '../electron/core/db.ts';
+import { createDefaultRoleBindings, DEFAULT_AUTOMATION_SWITCHES } from '../electron/core/defaults.ts';
+import { invokeRoleAgent, type RoleTurnOptions } from '../electron/core/drivers/index.ts';
+import { GitWorktreeManager } from '../electron/core/gitWorktree.ts';
+import { ControlPlaneOrchestrator } from '../electron/core/orchestrator.ts';
+import { makeWorkflowNode } from '../electron/core/workflowGraph.ts';
+
+function temporary(context: TestContext) {
+  const root = mkdtempSync(path.join(tmpdir(), 'trio-delivery-'));
+  context.after(() => {
+    assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()));
+    assert.match(path.basename(root), /^trio-delivery-/);
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  });
+  return root;
+}
+
+function request(context: TestContext, responses: Response[]): RoleTurnOptions {
+  const db = new HubDatabase(':memory:');
+  context.after(() => db.close());
+  db.saveConfig({ credentials: { ...db.getConfig().credentials, openaiApiKey: 'fixture',
+    anthropicApiKey: 'fixture', geminiApiKey: 'fixture' } });
+  context.mock.method(globalThis, 'fetch', async () => {
+    const next = responses.shift();
+    if (!next) throw new Error('unexpected request');
+    return next;
+  });
+  return { db, agyBridgeScriptPath: '', slotId: 'backend_builder',
+    binding: createDefaultRoleBindings('api_harness').backend_builder,
+    purposeTag: 'single_direct_exec', cwd: process.cwd(), systemPrompt: 'test', userPrompt: 'fixture',
+    writable: false, allowShellCommands: false, allowMcpTools: false };
+}
+
+test('failure defaults survive restart, stay project-local and reset to ask', context => {
+  const root = temporary(context);
+  const file = path.join(root, 'state.sqlite');
+  const first = path.join(root, 'one');
+  const second = path.join(root, 'two');
+  const initial = new HubDatabase(file);
+  try {
+    assert.equal(initial.getFailurePolicy(first), 'ask');
+    initial.setFailurePolicy(first, 'retry');
+    initial.setFailurePolicy(second, 'pause');
+  } finally { initial.close(); }
+  const reopened = new HubDatabase(file);
+  try {
+    assert.equal(reopened.getFailurePolicy(first + path.sep), 'retry');
+    if (process.platform === 'win32') assert.equal(reopened.getFailurePolicy(first.toUpperCase()), 'retry');
+    assert.equal(reopened.getFailurePolicy(second), 'pause');
+    assert.equal(reopened.getFailurePolicy(root), 'ask');
+    assert.throws(() => reopened.setFailurePolicy('', 'auto'));
+    assert.throws(() => reopened.setFailurePolicy(first, 'unknown' as never));
+    reopened.setFailurePolicy(first, 'ask');
+    assert.equal(reopened.getFailurePolicy(first), 'ask');
+    assert.equal(reopened.getFailurePolicy(second), 'pause');
+  } finally { reopened.close(); }
+});
+
+test('quota waits for explicit auto before using the configured fallback, redacts provider text', async context => {
+  const replies = [new Response('private-token-in-body', { status: 429 }),
+    Response.json({ candidates: [{ content: { parts: [{ text: 'done' }] } }] })];
+  const opts = request(context, replies);
+  opts.binding.fallbackModelSpecId = 'neon';
+  let calls = 0;
+  opts.onBeforeInvoke = () => { calls++; };
+  let approve!: () => void;
+  const gate = new Promise<'auto'>(resolve => { approve = () => resolve('auto'); });
+  opts.onDeliveryFailure = async failure => {
+    assert.equal(failure.automatic, 'fallback');
+    assert.match(failure.fallback!, /Neon/);
+    assert.doesNotMatch(JSON.stringify(failure), /private-token/);
+    return gate;
+  };
+  const pending = invokeRoleAgent(opts);
+  await delay(30);
+  assert.equal(calls, 1);
+  assert.equal(replies.length, 1);
+  approve();
+  assert.equal((await pending).finalText, 'done');
+  assert.equal(calls, 2);
+});
+
+test('truncated replies, empty text and malformed verdicts do not count as delivery', async context => {
+  const replies = [Response.json({ choices: [{ message: { content: 'partial' }, finish_reason: 'length' }] }),
+    Response.json({ stop_reason: 'max_tokens', content: [{ type: 'text', text: 'partial' }] }),
+    Response.json({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'partial' }] } }] }),
+    ...[' ', '{}', '{}', '{}', 'null', '{}', '{"passed":false}'].map(content => Response.json({ choices: [{ message: { content } }] }))];
+  const opts = request(context, replies);
+  let requests = 0;
+  opts.onDeliveryFailure = async failure => {
+    assert.equal(failure.automatic, 'retry');
+    requests++;
+    return 'pause';
+  };
+  for (const model of ['sol', 'fable', 'neon']) {
+    opts.binding.modelSpecId = model;
+    await assert.rejects(invokeRoleAgent(opts), /截断/);
+  }
+  opts.binding.modelSpecId = 'sol';
+  await assert.rejects(invokeRoleAgent(opts), /空回复/);
+  for (const purposeTag of ['stage1_plan', 'cross_review_carbon', 'final_audit_astra', 'sop_pre_destructive_audit', 'sop_post_audit_carbon']) {
+    await assert.rejects(invokeRoleAgent({ ...opts, purposeTag }), /缺少有效结构/);
+  }
+  const rejected = await invokeRoleAgent({ ...opts, purposeTag: 'final_audit_astra' });
+  assert.equal(rejected.finalText, '{"passed":false}');
+  assert.equal(requests, 9);
+});
+
+test('budget and cancellation bypass the decision path, irreversible steps never auto-retry', async context => {
+  const replies = [new Response('', { status: 503 })];
+  const opts = request(context, replies);
+  let prompts = 0;
+  opts.onDeliveryFailure = async failure => {
+    prompts++;
+    assert.equal(failure.irreversible, true);
+    assert.equal(failure.automatic, 'pause');
+    return 'auto';
+  };
+  await assert.rejects(invokeRoleAgent({ ...opts, signal: AbortSignal.abort() }), /abort/i);
+  await assert.rejects(invokeRoleAgent({ ...opts, onBeforeInvoke: () => { throw Error('budget'); } }), /budget/);
+  assert.equal(prompts, 0);
+  await assert.rejects(invokeRoleAgent({ ...opts, purposeTag: 'sop_execute_destructive' }), /503/);
+  assert.equal(prompts, 1);
+});
+
+test('graph waits, remembers retry only for this repo, asks again then clears the stale decision on pause', async context => {
+  const root = temporary(context);
+  const db = new HubDatabase(':memory:');
+  const gitMgr = new GitWorktreeManager(path.join(root, 'worktrees'));
+  const controller = new ControlPlaneOrchestrator({ db, gitMgr, agyBridgeScriptPath: '' });
+  const repoPath = path.join(root, 'repo');
+  const start = (parallel = false) => controller.createAndStartRun({ repoPath, topology: 'scheme_a',
+    instruction: '[SIM_PRIMARY_429] 演练暂停', roleBindings: createDefaultRoleBindings('dry_run_sim'),
+    switches: { ...DEFAULT_AUTOMATION_SWITCHES, enableAutoSopRouting: false },
+    workflowGraph: { id: 'delivery', name: 'delivery', nodes: [makeWorkflowNode('task_input', 'task'),
+      makeWorkflowNode('coder', 'worker'), makeWorkflowNode('delivery_output', 'done'),
+      ...(parallel ? [makeWorkflowNode('coder', 'second', 0, 0, '另一模型', { modelSpecId: 'sol' })] : [])],
+    edges: [{ id: 'start', source: 'task', sourcePort: 'task', target: 'worker', targetPort: 'task' },
+      { id: 'end', source: 'worker', sourcePort: 'workspace', target: 'done', targetPort: 'workspace' },
+      ...(parallel ? [{ id: 'second-start', source: 'task', sourcePort: 'task', target: 'second', targetPort: 'task' },
+        { id: 'second-end', source: 'second', sourcePort: 'workspace', target: 'done', targetPort: 'workspace' }] : [])] } });
+  const wait = async (runId: string, waiting: boolean, count = 1) => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const run = db.getRun(runId)!;
+      if (waiting ? run.deliveryFailures?.length === count : run.status === 'paused' && !controller.isBusyForUpdate()) return run;
+      if (run.status === 'failed') throw Error(run.errorMessage);
+      await delay(20);
+    }
+    throw Error(`Timed out: ${db.getRun(runId)?.status}`);
+  };
+  try {
+    const run = await start();
+    const first = await wait(run.id, true);
+    assert.equal(first.agentCallCount, 1);
+    const prompt = first.deliveryFailures![0];
+    assert.equal(prompt.canRemember, true);
+    controller.resolveDeliveryFailure(run.id, prompt.id, 'retry', true);
+    const again = await wait(run.id, true);
+    assert.equal(again.agentCallCount, 2);
+    assert.equal(again.deliveryFailures![0].repeated, true);
+    assert.equal(again.deliveryFailures![0].canRemember, false);
+    controller.resolveDeliveryFailure(run.id, again.deliveryFailures![0].id, 'pause', false);
+    assert.equal((await wait(run.id, false)).deliveryFailures, undefined);
+    assert.equal(db.getFailurePolicy(repoPath), 'retry');
+    const next = await start();
+    const repeated = await wait(next.id, true);
+    assert.equal(repeated.agentCallCount, 2);
+    controller.pauseRun(next.id);
+    await wait(next.id, false);
+    assert.throws(() => controller.resolveDeliveryFailure(next.id, repeated.deliveryFailures![0].id, 'auto', false));
+    db.setFailurePolicy(repoPath, 'pause');
+    const paused = await wait((await start()).id, false);
+    assert.equal(paused.agentCallCount, 1);
+    assert.equal(paused.deliveryFailures, undefined);
+    db.setFailurePolicy(repoPath, 'ask');
+    const pair = await start(true);
+    const both = await wait(pair.id, true, 2);
+    const [left, right] = both.deliveryFailures!;
+    assert.notEqual(left.id, right.id);
+    controller.resolveDeliveryFailure(pair.id, left.id, 'retry', false);
+    const pending = await wait(pair.id, true, 2);
+    assert.ok(pending.deliveryFailures?.some(item => item.id === right.id));
+    assert.ok(pending.deliveryFailures?.some(item => item.id !== left.id && item.repeated));
+    controller.resolveDeliveryFailure(pair.id, right.id, 'pause', false);
+    assert.equal((await wait(pair.id, false)).deliveryFailures, undefined);
+    assert.equal(db.getFailurePolicy(repoPath), 'ask');
+  } finally { db.close(); }
+});

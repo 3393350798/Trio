@@ -54,6 +54,17 @@ import type {
   TaskRun,
 } from '../electron/core/types.ts';
 
+async function waitForDeliveryFailure(db: HubDatabase, runId: string) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const run = db.getRun(runId);
+    if (run?.deliveryFailures?.length) return run.deliveryFailures[0];
+    if (run?.status === 'failed') throw new Error(run.errorMessage);
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error(`No delivery prompt for ${runId}: ${db.getRun(runId)?.status}`);
+}
+
 function waitForRunStatus(
   orchestrator: ControlPlaneOrchestrator,
   db: HubDatabase,
@@ -649,7 +660,12 @@ async function testUniversalSopCrystallizationSkillMdAndBudget(): Promise<void> 
       roleBindings: bindings,
       switches,
     });
+    const sopFailure = await waitForDeliveryFailure(db, opsRun5.id);
+    assert.equal(sopFailure.automatic, 'diagnose');
+    assert.equal(sopFailure.canRemember, true);
+    orchestrator.resolveDeliveryFailure(opsRun5.id, sopFailure.id, 'auto', false);
     const doneOps5 = await waitForRunStatus(orchestrator, db, opsRun5.id, ['completed_merged']);
+    assert.equal(db.getFailurePolicy(doneOps5.repoPath), 'ask');
     assert.ok(doneOps5.sopEscalatedFromDeepseek, 'Must record escalation from DeepSeek');
     const upgraded = orchestrator.upgradeSopVersion(doneOps5.id);
     assert.equal(upgraded.sop.version, 2);
@@ -860,13 +876,23 @@ async function testFiveStage1BackendEnhancements(): Promise<void> {
       repoPath: failoverRepo,
       topology: 'scheme_a',
       roleBindings: failoverBindings,
-      switches,
+      switches: { ...switches, maxAgentCallsPerRun: 60 },
     });
+    const quotaFailure = await waitForDeliveryFailure(db, failoverRun.id);
+    assert.equal(quotaFailure.automatic, 'fallback');
+    assert.equal(db.getFailurePolicy(failoverRepo), 'ask');
+    assert.equal(db.listEvents(failoverRun.id, 500).some(event => event.title.includes('故障自动转移')), false);
+    assert.throws(() => orchestrator.resolveDeliveryFailure('other', quotaFailure.id, 'auto', true));
+    orchestrator.resolveDeliveryFailure(failoverRun.id, quotaFailure.id, 'auto', true);
+    assert.throws(() => orchestrator.resolveDeliveryFailure(failoverRun.id, quotaFailure.id, 'auto', false));
+    assert.equal(db.getFailurePolicy(failoverRepo), 'auto');
     const completedFailover = await waitForRunStatus(orchestrator, db, failoverRun.id, [
       'completed_merged',
     ]);
     assert.equal(completedFailover.status, 'completed_merged');
     const failoverEvents = db.listEvents(failoverRun.id, 500);
+    const switchesUsed = failoverEvents.filter(event => event.title.includes('故障自动转移')).length;
+    assert.ok((completedFailover.agentCallCount ?? 0) >= 2 * switchesUsed, 'Charge both attempts per switch');
     assert.ok(
       failoverEvents.some(
         (e) =>
