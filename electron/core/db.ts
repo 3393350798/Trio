@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isFailureAction, type FailurePolicy } from './deliveryFailure.ts';
 import { normalizeWorkflowGraph, normalizeWorkflowNode, type WorkflowNode, type WorkflowGraph } from './workflowGraph.ts';
 import {
   BUILTIN_MODELS,
@@ -156,6 +157,27 @@ export class HubDatabase {
     const trimmed = (repoPath || '').trim();
     if (!trimmed) return '__global__';
     return path.resolve(trimmed).replace(/[\\/]+$/, '').toLowerCase();
+  }
+
+  private failureKey(repoPath: string): string {
+    if (typeof repoPath !== 'string' || !path.isAbsolute(repoPath.trim()) || repoPath.includes('\0')) {
+      throw new Error('请先选择项目目录。');
+    }
+    const resolved = path.resolve(repoPath.trim());
+    return 'delivery_failure:' + (process.platform === 'win32' ? resolved.toLowerCase() : resolved);
+  }
+
+  getFailurePolicy(repoPath: string): FailurePolicy {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get(this.failureKey(repoPath));
+    return isFailureAction(row?.value) ? row.value : 'ask';
+  }
+
+  setFailurePolicy(repoPath: string, value: FailurePolicy): FailurePolicy {
+    const key = this.failureKey(repoPath);
+    if (value === 'ask') this.db.prepare('DELETE FROM kv_settings WHERE key = ?').run(key);
+    else if (isFailureAction(value)) this.db.prepare('INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?)').run(key, value);
+    else throw new Error('无效的交付失败处理方式。');
+    return value;
   }
 
   getAutoUpdateCheck(): boolean {

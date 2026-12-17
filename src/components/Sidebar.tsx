@@ -108,7 +108,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-zinc-500">
             <span className="truncate font-mono-code">{repoName}</span>
             <span className="text-zinc-700">·</span>
-            <span className="shrink-0">{st.label}</span>
+            {run.deliveryFailures?.length ? <span className="shrink-0 text-amber-300">等待处理</span>
+              : <span className="shrink-0">{st.label}</span>}
             {workflowName && <span title={workflowName}
               className="min-w-0 max-w-[98px] truncate rounded border border-white/[0.06] bg-white/[0.04] px-1 text-[9.5px] text-zinc-500">
               {workflowName}

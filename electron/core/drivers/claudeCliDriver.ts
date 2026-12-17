@@ -10,6 +10,7 @@ interface ClaudeCliResult {
   result?: string;
   session_id?: string;
   is_error?: boolean;
+  stop_reason?: string;
   errors?: string[];
   usage?: {
     input_tokens?: number;
@@ -133,7 +134,7 @@ export async function runClaudeCliDriver(ctx: DriverInvokeContext): Promise<Driv
       } else {
         usage.estimate(prompt, finalText);
       }
-      resolve({ finalText, sessionId: response?.session_id, usage: usage.finish() });
+      resolve({ finalText, sessionId: response?.session_id, truncated: response?.stop_reason === 'max_tokens', usage: usage.finish() });
     });
     child.stdin.end(prompt, 'utf8');
   });

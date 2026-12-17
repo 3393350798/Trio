@@ -1466,7 +1466,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </select>
                 </label>
                 <label className="flex items-center justify-between gap-3 text-[12px]">
-                  CLI/API 故障自动转移
+                  自动判断时允许切换至备选通道
                   <input type="checkbox" checked={config.defaultSwitches.enableAutoFailover !== false}
                     onChange={(event) => onToggleSwitch('enableAutoFailover', event.target.checked)}
                     className="accent-violet-300" />

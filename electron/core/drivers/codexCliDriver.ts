@@ -47,6 +47,7 @@ export interface DriverInvokeContext {
 
 export interface DriverInvokeResult {
   finalText: string;
+  truncated?: boolean;
   sessionId?: string;
   usage?: DriverUsageMetrics;
 }
@@ -149,7 +150,6 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
 
     const onAbort = () => {
       stopCliProcess(child);
-      cleanupTemps();
       reject(new Error('Task cancelled or paused by user.'));
     };
     if (ctx.signal) {
@@ -226,7 +226,7 @@ export async function runCodexCliDriver(ctx: DriverInvokeContext): Promise<Drive
       }
       cleanupTemps();
       const finalText = (fileText || streamedAgentMsg).trim();
-      if (code !== 0 && (ctx.connectivityTest || !finalText)) {
+      if (code !== 0) {
         reject(
           new Error(
             `Codex CLI 退出码 ${code}。\n${stderrBuf.slice(-2000) || '请检查模型名称或切换为 API 通道。'}`,

@@ -106,6 +106,9 @@ const api = {
     opts?: { replan?: boolean; feedback?: string },
   ): Promise<TaskRun> => ipcRenderer.invoke('hub:approve-plan', runId, opts),
 
+  getFailurePolicy: (...args: Parameters<AiHubApi['getFailurePolicy']>) => ipcRenderer.invoke('hub:get-failure-policy', ...args),
+  setFailurePolicy: (...args: Parameters<AiHubApi['setFailurePolicy']>) => ipcRenderer.invoke('hub:set-failure-policy', ...args),
+  resolveDeliveryFailure: (...args: Parameters<AiHubApi['resolveDeliveryFailure']>) => ipcRenderer.invoke('hub:resolve-delivery-failure', ...args),
   pauseRun: (runId: string): Promise<TaskRun> => ipcRenderer.invoke('hub:pause-run', runId),
   resumeRun: (runId: string): Promise<TaskRun> => ipcRenderer.invoke('hub:resume-run', runId),
 

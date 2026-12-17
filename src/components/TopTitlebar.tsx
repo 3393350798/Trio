@@ -17,6 +17,7 @@ interface TopTitlebarProps {
   inspectorOpen: boolean;
   activeRun: TaskRun | null;
   draftRepoPath: string;
+  onOpenProject: (path: string) => void;
   onToggleSidebar: () => void;
   onToggleInspector: () => void;
   onOpenBudgetInspector: () => void;
@@ -31,6 +32,7 @@ export const TopTitlebar: React.FC<TopTitlebarProps> = ({
   inspectorOpen,
   activeRun,
   draftRepoPath,
+  onOpenProject,
   onToggleSidebar,
   onToggleInspector,
   onOpenBudgetInspector,
@@ -83,13 +85,15 @@ export const TopTitlebar: React.FC<TopTitlebarProps> = ({
         </div>
 
         {repoLabel && (
-          <div
-            title={activeRun ? activeRun.repoPath : draftRepoPath}
-            className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.06] text-[11px] text-zinc-400 max-w-[160px]"
+          <button type="button" aria-label={`项目设置与记忆：${repoLabel}`}
+            title={`项目设置与记忆 · ${activeRun ? activeRun.repoPath : draftRepoPath}`}
+            onClick={() => onOpenProject(activeRun ? activeRun.repoPath : draftRepoPath.trim())}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.06] text-[11px] text-zinc-400 max-w-[160px] hover:text-white hover:bg-white/10"
           >
             <FolderGit2 className="w-3 h-3 text-zinc-500 shrink-0" />
             <span className="truncate font-mono-code">{repoLabel}</span>
-          </div>
+            <span aria-hidden="true">▾</span>
+          </button>
         )}
       </div>
 

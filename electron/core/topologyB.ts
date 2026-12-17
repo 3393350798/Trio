@@ -26,6 +26,7 @@ export async function executeTopologyBRound(params: {
   gitMgr: GitWorktreeManager;
   agyBridgeScriptPath: string;
   onUsage?: RoleUsageObserver;
+  onDeliveryFailure?: import('./deliveryFailure.ts').FailureHandler;
   invokeDeepseekTool?: DeepseekToolDelegateFn;
   onBeforeInvoke?: (slotId: RoleSlotId) => void;
   onFailover?: (slotId: RoleSlotId, fromDesc: string, toDesc: string, errMsg: string) => void;
@@ -101,6 +102,7 @@ export async function executeTopologyBRound(params: {
       invokeDeepseekTool,
       enableAutoFailover: run.switches.enableAutoFailover !== false,
       onUsage: params.onUsage,
+      onDeliveryFailure: params.onDeliveryFailure,
       onBeforeInvoke: params.onBeforeInvoke,
       onFailover: (fromDesc, toDesc, errMsg) =>
         params.onFailover?.('executor_lead', fromDesc, toDesc, errMsg),
@@ -183,6 +185,7 @@ export async function executeTopologyBRound(params: {
       invokeDeepseekTool,
       enableAutoFailover: run.switches.enableAutoFailover !== false,
       onUsage: params.onUsage,
+      onDeliveryFailure: params.onDeliveryFailure,
       onBeforeInvoke: params.onBeforeInvoke,
       onFailover: (fromDesc, toDesc, errMsg) =>
         params.onFailover?.('backend_builder', fromDesc, toDesc, errMsg),

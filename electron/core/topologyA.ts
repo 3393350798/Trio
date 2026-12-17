@@ -26,6 +26,7 @@ export async function executeTopologyARound(params: {
   gitMgr: GitWorktreeManager;
   agyBridgeScriptPath: string;
   onUsage?: RoleUsageObserver;
+  onDeliveryFailure?: import('./deliveryFailure.ts').FailureHandler;
   createOnDemandDeepseekTool?: DeepseekToolFactory;
   onBeforeInvoke?: (slotId: RoleSlotId) => void;
   onFailover?: (slotId: RoleSlotId, fromDesc: string, toDesc: string, errMsg: string) => void;
@@ -119,6 +120,7 @@ export async function executeTopologyARound(params: {
             attachments: params.attachments,
             enableAutoFailover: run.switches.enableAutoFailover !== false,
             onUsage: params.onUsage,
+            onDeliveryFailure: params.onDeliveryFailure,
             onBeforeInvoke: params.onBeforeInvoke,
             onFailover: (fromDesc, toDesc, errMsg) =>
               params.onFailover?.('backend_builder', fromDesc, toDesc, errMsg),
@@ -143,6 +145,7 @@ export async function executeTopologyARound(params: {
             attachments: params.attachments,
             enableAutoFailover: run.switches.enableAutoFailover !== false,
             onUsage: params.onUsage,
+            onDeliveryFailure: params.onDeliveryFailure,
             onBeforeInvoke: params.onBeforeInvoke,
             onFailover: (fromDesc, toDesc, errMsg) =>
               params.onFailover?.('executor_lead', fromDesc, toDesc, errMsg),
@@ -205,6 +208,7 @@ export async function executeTopologyARound(params: {
         attachments: params.attachments,
         enableAutoFailover: run.switches.enableAutoFailover !== false,
         onUsage: params.onUsage,
+        onDeliveryFailure: params.onDeliveryFailure,
         onBeforeInvoke: params.onBeforeInvoke,
         onFailover: (fromDesc, toDesc, errMsg) =>
           params.onFailover?.('executor_lead', fromDesc, toDesc, errMsg),

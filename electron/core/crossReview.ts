@@ -50,6 +50,7 @@ export async function runCleanRoomDualCrossReview(params: {
   gitMgr: GitWorktreeManager;
   agyBridgeScriptPath: string;
   onUsage?: RoleUsageObserver;
+  onDeliveryFailure?: import('./deliveryFailure.ts').FailureHandler;
   onBeforeInvoke?: (slotId: RoleSlotId) => void;
   onFailover?: (slotId: RoleSlotId, fromDesc: string, toDesc: string, errMsg: string) => void;
   signal?: AbortSignal;
@@ -110,6 +111,7 @@ export async function runCleanRoomDualCrossReview(params: {
     ephemeralCleanRoom: true,
     enableAutoFailover: run.switches.enableAutoFailover !== false,
     onUsage: params.onUsage,
+    onDeliveryFailure: params.onDeliveryFailure,
     onBeforeInvoke: params.onBeforeInvoke,
     onFailover: (fromDesc, toDesc, error) => params.onFailover?.(slotId, fromDesc, toDesc, error),
     signal: params.signal,

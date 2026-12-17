@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Bell, X } from 'lucide-react';
 import { HeroComposer } from './components/HeroComposer';
+import { DeliveryFailureCard } from './components/DeliveryFailureCard';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { ProjectMemoryModal } from './components/ProjectMemoryModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -77,6 +78,8 @@ export const App: React.FC = () => {
     [runs, selectedRunId],
   );
 
+  const waitingRun = runs.find(run => run.id !== selectedRunId && run.deliveryFailures?.length);
+
   const handleSelectFromToast = useCallback((payload: DesktopToastPayload) => {
     if (payload.runId) {
       setSelectedRunId(payload.runId);
@@ -145,6 +148,7 @@ export const App: React.FC = () => {
     });
 
     const offAttn = window.aiHub.onAttentionNeeded((payload) => {
+      if (payload.title === '模型交付失败') return;
       setBanner({ kind: 'info', text: `${payload.title}：${payload.body}` });
       setSelectedRunId((curr) => {
         if (curr === payload.runId) {
@@ -552,6 +556,7 @@ export const App: React.FC = () => {
     <div className="h-screen w-screen flex flex-col bg-[#0d0d0f] text-zinc-200 overflow-hidden">
       {/* Top Custom Draggable Frameless Titlebar */}
       <TopTitlebar
+        onOpenProject={setMemoryModalRepoPath}
         sidebarOpen={sidebarOpen}
         inspectorOpen={inspectorOpen}
         activeRun={activeRun}
@@ -596,6 +601,20 @@ export const App: React.FC = () => {
 
         {/* Zone 2: Center Canvas */}
         <main className="flex-1 min-w-0 h-full bg-[#121215] flex flex-col overflow-hidden relative">
+          {waitingRun && (
+            <button type="button" onClick={() => setSelectedRunId(waitingRun.id)}
+              className="shrink-0 truncate text-left px-4 py-2 bg-amber-300/10 text-amber-200 text-xs hover:underline">
+              其他任务的模型交付失败，点击处理：{waitingRun.title || waitingRun.instruction}
+            </button>
+          )}
+          {!!activeRun?.deliveryFailures?.length && (
+            <div className="shrink-0 max-h-[45%] overflow-y-auto">
+              {activeRun.deliveryFailures.map(failure => (
+                <DeliveryFailureCard key={failure.id} runId={activeRun.id} failure={failure}
+                  onSettings={() => setMemoryModalRepoPath(activeRun.repoPath)} />
+              ))}
+            </div>
+          )}
           {update?.latest && ['available', 'ready'].includes(update.phase) &&
             dismissedUpdate !== `${update.latest}-${update.phase}` && !settingsOpen && (
             <div className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-400/10 px-4 py-2 text-xs text-violet-100">

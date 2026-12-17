@@ -442,6 +442,7 @@ export interface TaskRun {
   baselineSha: string;
   topology: WorkflowTopology;
   status: RunStatus;
+  deliveryFailures?: import('./deliveryFailure.ts').DeliveryFailure[];
   activeStageSlot?: RoleSlotId;
   statusMessage: string;
   errorMessage?: string;

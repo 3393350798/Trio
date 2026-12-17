@@ -1,4 +1,5 @@
 import type { UpdateAction, UpdateState } from '../../electron/core/updater.ts';
+import type { FailureAction, FailurePolicy } from '../../electron/core/deliveryFailure.ts';
 import type {
   ArchitecturePlan,
   AutomationSwitches,
@@ -200,6 +201,9 @@ export interface AiHubApi {
     runId: string,
     opts?: { replan?: boolean; feedback?: string },
   ) => Promise<TaskRun>;
+  getFailurePolicy: (repoPath: string) => Promise<FailurePolicy>;
+  setFailurePolicy: (repoPath: string, policy: FailurePolicy) => Promise<FailurePolicy>;
+  resolveDeliveryFailure: (runId: string, requestId: string, action: FailureAction, remember: boolean) => Promise<void>;
   pauseRun: (runId: string) => Promise<TaskRun>;
   resumeRun: (runId: string) => Promise<TaskRun>;
   rerunCheckpoint: (runId: string, stageKey: string) => Promise<TaskRun>;

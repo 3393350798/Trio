@@ -31,6 +31,7 @@ interface OpenAiMessage {
 
 interface OpenAiResponse {
   choices?: Array<{
+    finish_reason?: string;
     message?: OpenAiMessage;
     delta?: Omit<OpenAiMessage, 'tool_calls'> & {
       tool_calls?: Array<{ index: number; id?: string; type?: string; function?: { name?: string; arguments?: string } }>;
@@ -54,7 +55,7 @@ interface GeminiPart {
   functionCall?: { name: string; args: Record<string, unknown> };
 }
 interface GeminiResponse {
-  candidates?: Array<{ content?: { role?: string; parts?: GeminiPart[] } }>;
+  candidates?: Array<{ content?: { role?: string; parts?: GeminiPart[] }; finishReason?: string }>;
   usageMetadata?: {
     promptTokenCount?: number;
     cachedContentTokenCount?: number;
@@ -104,11 +105,13 @@ async function collectOpenAi(resp: Response, ctx: DriverInvokeContext, usage: Us
   const streamedUsage = resp.headers.get('content-type')?.includes('text/event-stream') ? usage : undefined;
   let reported: OpenAiResponse['usage'];
   let msg: OpenAiMessage | undefined;
+  let truncated = false;
   const calls = new Map<number, NonNullable<OpenAiMessage['tool_calls']>[number]>();
   for await (const data of readProviderResponse<OpenAiResponse>(resp)) {
     if (data.error) throw new Error(data.error.message || 'OpenAI stream error.');
     reported = data.usage ?? reported;
     const choice = data.choices?.[0];
+    truncated ||= choice?.finish_reason === 'length';
     if (choice?.message) {
       msg = choice.message;
       observeText(ctx, streamedUsage, msg.reasoning_content ?? msg.reasoning, true);
@@ -131,27 +134,30 @@ async function collectOpenAi(resp: Response, ctx: DriverInvokeContext, usage: Us
       calls.set(part.index, call);
     }
   }
+  if (!msg && truncated) throw new Error('模型输出被截断');
   if (!msg) throw new Error('API returned empty choices.');
   if (calls.size) msg.tool_calls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
   // OpenAI response messages need not carry thought text in subsequent tool turns.
   if (!msg.reasoning_content) delete msg.reasoning_content;
-  return { msg, reported };
+  return { msg, reported, truncated };
 }
 
 async function collectGemini(resp: Response, ctx: DriverInvokeContext, usage: UsageTracker) {
   const streamedUsage = resp.headers.get('content-type')?.includes('text/event-stream') ? usage : undefined;
   let reported: GeminiResponse['usageMetadata'];
+  let truncated = false;
   const parts: GeminiPart[] = [];
   for await (const data of readProviderResponse<GeminiResponse>(resp)) {
     if (data.error) throw new Error(data.error.message || 'Gemini stream error.');
     reported = data.usageMetadata ?? reported;
+    truncated ||= data.candidates?.[0]?.finishReason === 'MAX_TOKENS';
     for (const part of data.candidates?.[0]?.content?.parts ?? []) {
       parts.push(part);
       observeText(ctx, streamedUsage, part.text, part.thought);
     }
   }
-  if (!parts.length) throw new Error('Gemini API returned empty candidate parts.');
-  return { parts, reported };
+  if (!parts.length && !truncated) throw new Error('Gemini API returned empty candidate parts.');
+  return { parts, reported, truncated };
 }
 
 
@@ -259,13 +265,15 @@ interface AnthropicResponse {
   error?: { type?: string; message?: string };
   index?: number;
   content_block?: AnthropicBlock;
-  delta?: { text?: string; thinking?: string; signature?: string; partial_json?: string };
+  stop_reason?: string;
+  delta?: { text?: string; thinking?: string; signature?: string; partial_json?: string; stop_reason?: string };
 }
 
 async function collectAnthropic(resp: Response, ctx: DriverInvokeContext, usage: UsageTracker) {
   const blocks = new Map<number, AnthropicBlock>();
   const partialInputs = new Map<number, string>();
   let reported: AnthropicUsage | undefined;
+  let truncated = false;
   const startBlock = (index: number, block: AnthropicBlock) => {
     blocks.set(index, { ...block });
     observeText(ctx, usage, block.text);
@@ -276,6 +284,7 @@ async function collectAnthropic(resp: Response, ctx: DriverInvokeContext, usage:
       throw new Error(['Anthropic API', data.error.type, data.error.message].filter(Boolean).join(': '));
     }
     const metrics = data.message?.usage ?? data.usage;
+    truncated ||= (data.delta?.stop_reason ?? data.stop_reason) === 'max_tokens';
     if (metrics) reported = { ...reported, ...metrics };
     (data.message?.content ?? data.content)?.forEach((block, index) => startBlock(index, block));
     const index = data.index;
@@ -294,13 +303,13 @@ async function collectAnthropic(resp: Response, ctx: DriverInvokeContext, usage:
     observeText(ctx, usage, text);
     observeText(ctx, usage, thinking, true);
   }
-  if (!blocks.size) throw new Error('Anthropic API returned empty content.');
+  if (!blocks.size && !truncated) throw new Error('Anthropic API returned empty content.');
   const content = [...blocks.entries()].sort(([a], [b]) => a - b).map(([index, block]) => {
     const input = partialInputs.get(index);
-    if (input) block.input = JSON.parse(input) as Record<string, unknown>;
+    if (input && !truncated) block.input = JSON.parse(input) as Record<string, unknown>;
     return block;
   });
-  return { content, reported };
+  return { content, reported, truncated };
 }
 
 async function runAnthropicNativeLoop(
@@ -360,7 +369,7 @@ async function runAnthropicNativeLoop(
     if (!resp.ok) {
       throw new Error('Anthropic Messages API HTTP ' + resp.status + ': ' + (await resp.text()).slice(0, 800));
     }
-    const { content, reported } = await collectAnthropic(resp, ctx, usage);
+    const { content, reported, truncated } = await collectAnthropic(resp, ctx, usage);
     const finalText = content.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('').trim();
     if (reported) {
       const cached = tokenCount(reported.cache_read_input_tokens);
@@ -376,7 +385,7 @@ async function runAnthropicNativeLoop(
     }
 
     const calls = content.filter((block) => block.type === 'tool_use');
-    if (!calls.length) return { finalText, usage: usage.finish() };
+    if (truncated || !calls.length) return { finalText, truncated, usage: usage.finish() };
     messages.push({ role: 'assistant', content });
     const results = [];
     for (const call of calls) {
@@ -512,7 +521,7 @@ async function runOpenAiCompatibleLoop(
       throw new Error('OpenAI Compatible API HTTP ' + resp.status + ': ' + errText.slice(0, 800));
     }
 
-    const { msg, reported } = await collectOpenAi(resp, ctx, usage);
+    const { msg, reported, truncated } = await collectOpenAi(resp, ctx, usage);
     if (reported) {
       usage.record({
         inputTokens: tokenCount(reported.prompt_tokens),
@@ -528,8 +537,8 @@ async function runOpenAiCompatibleLoop(
 
     messages.push(msg as Record<string, unknown>);
 
-    if (!msg.tool_calls || msg.tool_calls.length === 0) {
-      return { finalText: (msg.content || '').trim(), usage: usage.finish() };
+    if (truncated || !msg.tool_calls || msg.tool_calls.length === 0) {
+      return { finalText: (msg.content || '').trim(), truncated, usage: usage.finish() };
     }
 
     if (local && ctx.localTools === false) throw new Error('本地模型返回了已禁用的工具调用。');
@@ -657,7 +666,7 @@ async function runGeminiNativeLoop(
       throw new Error('Gemini API HTTP ' + resp.status + ': ' + errText.slice(0, 800));
     }
 
-    const { parts, reported } = await collectGemini(resp, ctx, usage);
+    const { parts, reported, truncated } = await collectGemini(resp, ctx, usage);
     const streamed = resp.headers.get('content-type')?.includes('text/event-stream');
     const finalText = parts.filter((part) => !part.thought && part.text)
       .map((part) => part.text).join(streamed ? '' : '\n');
@@ -676,7 +685,7 @@ async function runGeminiNativeLoop(
     }
     contents.push({ role: 'model', parts });
     const fnCalls = parts.flatMap((part) => part.functionCall ? [part.functionCall] : []);
-    if (!fnCalls.length) return { finalText: finalText.trim(), usage: usage.finish() };
+    if (truncated || !fnCalls.length) return { finalText: finalText.trim(), truncated, usage: usage.finish() };
 
     const responseParts: Array<Record<string, unknown>> = [];
     for (const fc of fnCalls) {

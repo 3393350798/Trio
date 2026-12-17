@@ -11,6 +11,7 @@ import { testChannel } from './core/channelProbe.ts';
 import { CHANNEL_TEST_CONCURRENCY, type ChannelId, type ChannelTestResult } from './core/channelTests.ts';
 import { cliLaunch } from './core/platform.ts';
 import type { AppPersistedConfig, HubDatabase } from './core/db.ts';
+import type { FailureAction, FailurePolicy } from './core/deliveryFailure.ts';
 import { BUILTIN_MODELS, ROLE_SLOT_META, TOPOLOGY_PRESETS } from './core/defaults.ts';
 import { mcpManager } from './core/mcpManager.ts';
 import type { ControlPlaneOrchestrator } from './core/orchestrator.ts';
@@ -324,7 +325,7 @@ export function registerIpcHandlers(params: {
           ...payload,
           id: randomUUID(),
           kind: 'attention',
-          inspectorTab: payload.title.includes('方案') ? 'plan' : 'audit',
+          inspectorTab: payload.title === '模型交付失败' ? undefined : payload.title.includes('方案') ? 'plan' : 'audit',
           timestamp: new Date().toISOString(),
         }, { dedupRunId: payload.runId, dedupKey: `attention:${run?.status}:${payload.title}` });
       }
@@ -621,6 +622,24 @@ export function registerIpcHandlers(params: {
       return orchestrator.approvePlanAndContinue(runId, opts);
     },
   );
+
+  const requireMainFrame = (event: Electron.IpcMainInvokeEvent) => {
+    if (event.sender !== getWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('当前窗口无权处理交付失败。');
+    }
+  };
+  ipcMain.handle('hub:get-failure-policy', (event, repoPath: string) => {
+    requireMainFrame(event);
+    return db.getFailurePolicy(repoPath);
+  });
+  ipcMain.handle('hub:set-failure-policy', (event, repoPath: string, policy: FailurePolicy) => {
+    requireMainFrame(event);
+    return db.setFailurePolicy(repoPath, policy);
+  });
+  ipcMain.handle('hub:resolve-delivery-failure', (event, runId: string, requestId: string, action: FailureAction, remember: boolean) => {
+    requireMainFrame(event);
+    orchestrator.resolveDeliveryFailure(runId, requestId, action, remember);
+  });
 
   ipcMain.handle('hub:pause-run', (_event, runId: string) => {
     const run = db.getRun(runId);

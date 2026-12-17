@@ -2,6 +2,45 @@ import React, { useEffect, useState } from 'react';
 import { BookOpen, FileText, Loader2, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { getRepoBasename } from '../constants/ui';
 import type { RepoMemoryRule } from '../types/ipc';
+import type { FailurePolicy } from '../../electron/core/deliveryFailure';
+
+function ProjectFailurePolicy({ repoPath }: { repoPath: string }) {
+  const [policy, setPolicy] = useState<FailurePolicy>();
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    let disposed = false;
+    window.aiHub.getFailurePolicy(repoPath).then(value => {
+      if (!disposed) setPolicy(value);
+    }).catch(() => { if (!disposed) setMessage('暂时无法读取项目设置，请重新打开。'); });
+    return () => { disposed = true; };
+  }, [repoPath]);
+  const save = async (next: FailurePolicy) => {
+    setPending(true);
+    try {
+      setPolicy(await window.aiHub.setFailurePolicy(repoPath, next));
+      setMessage('已保存，仅对本项目之后的失败生效。');
+    } catch {
+      setMessage('未能保存，原设置不变。');
+    } finally { setPending(false); }
+  };
+  return (
+    <section className="rounded-xl border border-white/10 bg-[#0e0e11] p-3.5 text-xs space-y-2">
+      <label className="flex justify-between items-center gap-3 text-zinc-200">
+        模型交付失败时
+        <select aria-label="模型交付失败时" value={policy ?? 'ask'} disabled={!policy || pending} onChange={event => void save(event.target.value as FailurePolicy)}
+          className="bg-zinc-900 border border-white/10 rounded-md px-2 py-1.5 disabled:opacity-50">
+          <option value="ask">每次询问（默认）</option>
+          <option value="pause">暂停任务</option>
+          <option value="retry">重试原模型一次</option>
+          <option value="auto">自动判断</option>
+        </select>
+      </label>
+      <p className="leading-relaxed text-zinc-400">自动判断可按原因重试、启用已配置的备选、转入 SOP 排障或暂停。再次调用可能产生费用。重复失败或涉及不可逆操作时会重新询问。</p>
+      <div role="status" className="text-zinc-300">{message || '只保存在本机。选“每次询问”可清除本项目默认选项。'}</div>
+    </section>
+  );
+}
 
 interface ProjectMemoryModalProps {
   repoPath: string;
@@ -71,7 +110,7 @@ export const ProjectMemoryModal: React.FC<ProjectMemoryModalProps> = ({ repoPath
             <div className="flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-zinc-200 shrink-0" />
               <h2 className="text-[14px] font-semibold text-zinc-100 truncate">
-                项目级长期记忆与红线 · {repoName}
+                项目设置与记忆 · {repoName}
               </h2>
               <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-[10.5px] font-mono-code text-zinc-400 shrink-0">
                 {rules.length} 条
@@ -92,6 +131,7 @@ export const ProjectMemoryModal: React.FC<ProjectMemoryModalProps> = ({ repoPath
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <ProjectFailurePolicy key={repoPath} repoPath={repoPath} />
           {/* Auto-loaded Repo Instruction Files Banner */}
           <div className="rounded-xl bg-[#0e0e11] border border-white/[0.07] p-3.5 flex items-start gap-2.5">
             <FileText className="w-4 h-4 text-zinc-400 shrink-0 mt-0.5" />

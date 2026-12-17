@@ -5,6 +5,7 @@ import { activeCodeReviewSlots, codeReviewLabel } from './stageConfig.ts';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { isFailureAction, SopDiagnosisRequested, type DeliveryFailure, type FailureAction, type FailureHandler } from './deliveryFailure.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -92,6 +93,9 @@ export class ControlPlaneOrchestrator extends EventEmitter {
   private activeAborts = new Map<string, AbortController>();
   private readonly pipelineStops = new Map<string, Promise<void>>();
   private readonly pendingQueues = new Map<string, QueuedUserMessage[]>();
+  private readonly failureRequests = new Map<string, {
+    runId: string; failure: DeliveryFailure; resolve: (action: FailureAction) => void;
+  }>();
   private readonly steeringRunIds = new Set<string>();
   private readonly pendingSteers = new Map<string, QueuedUserMessage[]>();
   private readonly startingFollowUps = new Set<string>();
@@ -142,6 +146,8 @@ export class ControlPlaneOrchestrator extends EventEmitter {
       run.callsBySlot = persisted?.callsBySlot;
     }
     run.pendingQueue = [...this.getRunQueue(run.id)];
+    const failures = [...this.failureRequests.values()].filter(item => item.runId === run.id);
+    run.deliveryFailures = failures.length ? failures.map(item => item.failure) : undefined;
     this.db.upsertRun(run);
     this.emit('run_updated', run);
   }
@@ -544,7 +550,60 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     return run;
   }
 
-  pauseRun(runId: string): TaskRun {
+  resolveDeliveryFailure(runId: string, requestId: string, action: FailureAction, remember: boolean): void {
+    const pending = this.failureRequests.get(requestId);
+    if (!pending || pending.runId !== runId || !isFailureAction(action) || typeof remember !== 'boolean') {
+      throw new Error('处理请求无效或已结束。');
+    }
+    const run = this.mustGetRun(runId);
+    if (remember) {
+      if (!pending.failure.canRemember || this.db.getFailurePolicy(run.repoPath) !== 'ask') {
+        throw new Error('项目默认选项已变更，请取消勾选或在项目设置中修改。');
+      }
+      this.db.setFailurePolicy(run.repoPath, action);
+    }
+    pending.resolve(action);
+  }
+
+  private handleFailure(runId: string, signal: AbortSignal): FailureHandler {
+    return async details => {
+      signal.throwIfAborted();
+      const run = this.mustGetRun(runId);
+      const policy = this.db.getFailurePolicy(run.repoPath);
+      const failure = { ...details, id: crypto.randomUUID(), canRemember: policy === 'ask' && !details.irreversible };
+      const summary = `${failure.model}：${failure.reason}`;
+      this.emitTelemetry(run, failure.slot, 'warning', '模型交付失败', summary, failure.model);
+      let action: FailureAction;
+      if (policy === 'ask' || failure.repeated || failure.irreversible) {
+        action = await new Promise<FailureAction>((resolve, reject) => {
+          const abort = () => {
+            this.failureRequests.delete(failure.id);
+            reject(signal.reason);
+          };
+          this.failureRequests.set(failure.id, { runId, failure, resolve: choice => {
+            signal.removeEventListener('abort', abort);
+            this.failureRequests.delete(failure.id);
+            this.broadcastRun(this.mustGetRun(runId));
+            resolve(choice);
+          } });
+          signal.addEventListener('abort', abort, { once: true });
+          this.broadcastRun(run);
+          this.emit('attention_needed', { runId, title: '模型交付失败', body: summary });
+        });
+      } else action = policy;
+      signal.throwIfAborted();
+      const decision = action === 'auto' ? failure.automatic : action;
+      const labels = { pause: '暂停任务', retry: '重试原模型', fallback: '切换至已配置的备选', diagnose: '转入 SOP 排障' };
+      this.emitTelemetry(run, failure.slot, 'phase', action === 'auto' ? '自动判断' : '交付失败处理', labels[decision], failure.model);
+      if (decision === 'pause') {
+        this.pauseRun(runId, `${summary}。已暂停，请检查后继续。`);
+        signal.throwIfAborted();
+      }
+      return action;
+    };
+  }
+
+  pauseRun(runId: string, message?: string): TaskRun {
     this.activeAborts.get(runId)?.abort();
     this.steeringRunIds.delete(runId);
     const pendingSteers = this.pendingSteers.get(runId);
@@ -558,7 +617,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
       run.activeNodeIds = [];
       for (const state of Object.values(run.nodeStates ?? {})) if (state.status === 'running') state.status = 'pending';
     }
-    run.statusMessage = '已暂停流水线（可切换任意阶段模型后点击继续或从检查点重跑）';
+    run.statusMessage = message ?? '已暂停流水线（可切换任意阶段模型后点击继续或从检查点重跑）';
     this.broadcastRun(run);
     return run;
   }
@@ -808,6 +867,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
               slotId: 'executor_lead',
               binding: run.roleBindings.executor_lead,
               purposeTag: 'merge_rebase_conflict',
+              enableAutoFailover: run.switches.enableAutoFailover !== false,
               cwd: run.worktreePath,
               writable: true,
               allowShellCommands: true,
@@ -821,6 +881,10 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         }
       } catch (rebaseError) {
         await this.gitMgr.abortRebase(run.worktreePath);
+        if (rebaseError instanceof Error && rebaseError.name === 'AbortError') {
+          const latest = this.mustGetRun(run.id);
+          if (latest.status === 'paused') return latest;
+        }
         this.emitTelemetry(run, 'executor_lead', 'warning', '沙箱变基已撤销', String(rebaseError));
         throw rebaseError;
       }
@@ -1832,6 +1896,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
                     agyBridgeScriptPath: this.agyBridgeScriptPath,
                     onBeforeInvoke: budgetHook,
                     onFailover: failoverHook,
+                    onDeliveryFailure: this.handleFailure(runId, signal),
                     signal,
                     emitLog: logAdapter,
                   });
@@ -1850,6 +1915,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
                     agyBridgeScriptPath: this.agyBridgeScriptPath,
                     onBeforeInvoke: budgetHook,
                     onFailover: failoverHook,
+                    onDeliveryFailure: this.handleFailure(runId, signal),
                     signal,
                     emitLog: logAdapter,
                   });
@@ -2019,6 +2085,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
               agyBridgeScriptPath: this.agyBridgeScriptPath,
               onBeforeInvoke: budgetHook,
               onFailover: failoverHook,
+              onDeliveryFailure: this.handleFailure(runId, signal),
               signal,
               emitLog: logAdapter,
             });
@@ -2198,7 +2265,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         signal.throwIfAborted();
 
         const parsedFinal = extractJsonObject<Partial<FinalAuditReport>>(finalAuditRes.finalText, {
-          passed: true,
+          passed: false,
           executiveSummary: finalAuditRes.finalText.slice(0, 600),
         });
 
@@ -2208,7 +2275,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         run.finalAudit = {
           timestamp: new Date().toISOString(),
           auditorModel: finalAuditorSpec.displayName,
-          passed: parsedFinal.passed ?? true,
+          passed: parsedFinal.passed === true,
           executiveSummary: parsedFinal.executiveSummary || '终局审计完成',
           algorithmicComplexityVerdict:
             parsedFinal.algorithmicComplexityVerdict || '复杂度与性能边界符合架构预期',
@@ -2256,12 +2323,13 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         } else {
           run.status = 'ready_to_merge';
           run.activeStageSlot = undefined;
-          run.statusMessage =
-            '全流程交叉审核与终局算法审计已通过！请审阅最终变更并点击「一键合并回主分支」。';
+          run.statusMessage = run.finalAudit.passed
+            ? '全流程交叉审核与终局算法审计已通过！请审阅最终变更并点击「一键合并回主分支」。'
+            : '终局审计未通过，未自动合并。请核对审计意见与交付内容。';
           this.broadcastRun(run);
           this.emit('attention_needed', {
             runId: run.id,
-            title: '研发与双审全部通过，待合并确认',
+            title: run.finalAudit.passed ? '研发与双审全部通过，待合并确认' : '终局审计未通过，待人工核对',
             body: run.finalAudit.executiveSummary,
           });
         }
@@ -2345,8 +2413,17 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     };
   }
 
-  private invokeRunAgent(runId: string, opts: RoleTurnOptions) {
-    return invokeRoleAgent({ ...opts, onUsage: this.observeRunUsage(runId) });
+  private async invokeRunAgent(runId: string, opts: RoleTurnOptions) {
+    const active = opts.signal ?? this.activeAborts.get(runId)?.signal;
+    const standalone = active ? undefined : new AbortController();
+    if (standalone) this.activeAborts.set(runId, standalone);
+    const signal = active ?? standalone!.signal;
+    try {
+      return await invokeRoleAgent({ ...opts, signal, onUsage: this.observeRunUsage(runId),
+        onDeliveryFailure: this.handleFailure(runId, signal) });
+    } finally {
+      if (standalone && this.activeAborts.get(runId) === standalone) this.activeAborts.delete(runId);
+    }
   }
 
   private consumeCallBudget(runId: string, slotId: RoleSlotId): void {
@@ -2366,7 +2443,6 @@ export class ControlPlaneOrchestrator extends EventEmitter {
 
   /**
    * Universal DeepSeek SOP Execution Pipeline:
-   * 1) Phase 1: DeepSeek executes non-destructive SOP steps (with 1 retry + Carbon/Neon fallback escalation).
    * 2) Gate A: Mandatory Astra Pre-Action Verification Gate before ANY irreversible/destructive step.
    * 3) Destructive/irreversible step execution only after Astra approves (or human force-passes).
    * 4) Gate B: Carbon × Astra Post-SOP Dual Audit verifying completeness, guards & cleanup, updating SOP stats.
@@ -2434,48 +2510,35 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         .join('\n\n');
 
       let lastErr: Error | null = null;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const res = await this.invokeRunAgent(runId, {
-            db: this.db,
-            agyBridgeScriptPath: this.agyBridgeScriptPath,
-            slotId: 'auto_chore',
-            binding: choreBinding,
-            purposeTag: 'sop_execute_non_destructive',
-            cwd: run.worktreePath,
-            systemPrompt:
-              '你是 Trio的 DeepSeek 通用 SOP 执行引擎。严格按常规步骤和历史防坑护栏执行，使用内存环境变量 $HUB_SECRET_* 访问凭据，禁止打印明文密码，禁止越权执行高危/不可逆步骤。',
-            userPrompt: nonDestructivePrompt,
-            writable: true,
-            allowShellCommands: true,
-            attachments: run.attachments,
-            extraEnv: secretEnv,
-            enableAutoFailover: run.switches.enableAutoFailover !== false,
-            onBeforeInvoke: budgetHook,
-            onFailover: (fromDesc, toDesc, errMsg) =>
-              failoverHook('auto_chore', fromDesc, toDesc, errMsg),
-            signal,
-            onThought: (t) =>
-              this.emitTelemetry(run, 'auto_chore', 'thought', `${choreSpec.displayName} SOP 思考`, t),
-            onToolCall: (n, d) =>
-              this.emitTelemetry(run, 'auto_chore', 'tool_call', `${choreSpec.displayName} 执行: ${n}`, d),
-          });
-          phase1Output = res.finalText;
-          lastErr = null;
-          break;
-        } catch (err: unknown) {
-          if (signal.aborted || err instanceof BudgetExceededError) throw err;
-          lastErr = err instanceof Error ? err : new Error(String(err));
-          if (attempt === 1) {
-            this.emitTelemetry(
-              run,
-              'auto_chore',
-              'warning',
-              `${choreSpec.displayName} SOP 第 1 次执行失败，自动重试 1 次`,
-              lastErr.message,
-            );
-          }
-        }
+      try {
+        const res = await this.invokeRunAgent(runId, {
+          db: this.db,
+          agyBridgeScriptPath: this.agyBridgeScriptPath,
+          slotId: 'auto_chore',
+          binding: choreBinding,
+          purposeTag: 'sop_execute_non_destructive',
+          cwd: run.worktreePath,
+          systemPrompt:
+            '你是 Trio的 DeepSeek 通用 SOP 执行引擎。严格按常规步骤和历史防坑护栏执行，使用内存环境变量 $HUB_SECRET_* 访问凭据，禁止打印明文密码，禁止越权执行高危/不可逆步骤。',
+          userPrompt: nonDestructivePrompt,
+          writable: true,
+          allowShellCommands: true,
+          attachments: run.attachments,
+          extraEnv: secretEnv,
+          enableAutoFailover: run.switches.enableAutoFailover !== false,
+          onBeforeInvoke: budgetHook,
+          onFailover: (fromDesc, toDesc, errMsg) =>
+            failoverHook('auto_chore', fromDesc, toDesc, errMsg),
+          signal,
+          onThought: (t) =>
+            this.emitTelemetry(run, 'auto_chore', 'thought', `${choreSpec.displayName} SOP 思考`, t),
+          onToolCall: (n, d) =>
+            this.emitTelemetry(run, 'auto_chore', 'tool_call', `${choreSpec.displayName} 执行: ${n}`, d),
+        });
+        phase1Output = res.finalText;
+      } catch (err) {
+        if (signal.aborted || !(err instanceof SopDiagnosisRequested)) throw err;
+        lastErr = err;
       }
 
       if (lastErr) {
@@ -2633,11 +2696,11 @@ export class ControlPlaneOrchestrator extends EventEmitter {
           summary?: string;
           missingArtifacts?: string[];
         }>(preAuditRes.finalText, {
-          approved: missingArtifacts.length === 0,
+          approved: false,
           summary: preAuditRes.finalText.slice(0, 400),
         });
 
-        const prePassed = Boolean(parsedPre.approved) && missingArtifacts.length === 0;
+        const prePassed = parsedPre.approved === true && missingArtifacts.length === 0;
 
         if (!prePassed) {
           run = this.mustGetRun(runId);
@@ -2735,7 +2798,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         binding: run.roleBindings.reviewer_arch,
         purposeTag: 'sop_post_audit_carbon',
         cwd: run.worktreePath,
-        systemPrompt: '你是 Carbon SOP 合规审计官。核验交付完整性与历史防坑护栏是否全部遵守。返回 JSON。',
+        systemPrompt: '你是 Carbon SOP 合规审计官。核验交付完整性与历史防坑护栏是否全部遵守。返回 JSON，含 approved 布尔值和 executiveSummary。',
         userPrompt: `SOP: ${sop.name} (v${sop.version})\n防坑护栏: ${sop.pitfallsAndGuards.join('；') || '无'}\n执行日志:\n${phase1Output}`,
         writable: false,
         allowShellCommands: false,
@@ -2754,7 +2817,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         purposeTag: 'sop_post_audit_astra',
         cwd: run.worktreePath,
         systemPrompt:
-          '你是 Astra 终局收尾与安全审计官。确认全部步骤退出码 0、交付物完整且外部状态/资源收尾干净。返回 JSON FinalAuditReport。',
+          '你是 Astra 终局收尾与安全审计官。确认全部步骤退出码 0、交付物完整且外部状态/资源收尾干净。返回 JSON，含 passed 布尔值和 executiveSummary。',
         userPrompt: `SOP: ${sop.name} (v${sop.version})\n指令: ${run.instruction}\n执行日志:\n${phase1Output}`,
         writable: false,
         allowShellCommands: false,
@@ -2774,10 +2837,10 @@ export class ControlPlaneOrchestrator extends EventEmitter {
 
     const parsedCarbonPost = extractJsonObject<{ approved?: boolean; executiveSummary?: string }>(
       carbonPostRes.finalText,
-      { approved: true },
+      { approved: false },
     );
     const parsedAstraPost = extractJsonObject<Partial<FinalAuditReport>>(astraPostRes.finalText, {
-      passed: true,
+      passed: false,
       executiveSummary: astraPostRes.finalText.slice(0, 600),
     });
 
@@ -2787,7 +2850,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     run.finalAudit = {
       timestamp: new Date().toISOString(),
       auditorModel: `${carbonSpec.displayName} × ${astraSpec.displayName}`,
-      passed: Boolean(parsedAstraPost.passed ?? true) && Boolean(parsedCarbonPost.approved ?? true),
+      passed: parsedAstraPost.passed === true && parsedCarbonPost.approved === true,
       executiveSummary:
         parsedAstraPost.executiveSummary ||
         parsedCarbonPost.executiveSummary ||
@@ -2802,18 +2865,24 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         : [],
     };
 
-    if (run.finalAudit.passed) {
-      const latestSop = this.db.getSopPlaybook(sop.id) || sop;
-      this.db.upsertSopPlaybook({
-        ...latestSop,
-        stats: {
-          successCount: (latestSop.stats?.successCount ?? 0) + 1,
-          failCount: latestSop.stats?.failCount ?? 0,
-          savedFlagshipCalls:
-            (latestSop.stats?.savedFlagshipCalls ?? 0) + (hadEscalation ? 1 : 3),
-        },
-      });
+    if (!run.finalAudit.passed) {
+      run.status = 'paused';
+      run.activeStageSlot = undefined;
+      run.statusMessage = 'SOP 终审未通过，未自动合并。继续前请核实已经执行的步骤，避免重复操作。';
+      this.broadcastRun(run);
+      this.emit('attention_needed', { runId, title: 'SOP 终审未通过', body: run.statusMessage });
+      return false;
     }
+    const latestSop = this.db.getSopPlaybook(sop.id) || sop;
+    this.db.upsertSopPlaybook({
+      ...latestSop,
+      stats: {
+        successCount: (latestSop.stats?.successCount ?? 0) + 1,
+        failCount: latestSop.stats?.failCount ?? 0,
+        savedFlagshipCalls:
+          (latestSop.stats?.savedFlagshipCalls ?? 0) + (hadEscalation ? 1 : 3),
+      },
+    });
 
     this.emitTelemetry(
       run,
@@ -2876,7 +2945,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     const recoveredIds: string[] = [];
 
     for (const run of runs) {
-      if (!stuckStatuses.has(run.status)) continue;
+      if (!stuckStatuses.has(run.status) && !run.deliveryFailures?.length) continue;
       if (this.activeAborts.has(run.id)) continue;
 
       run.status = 'paused';

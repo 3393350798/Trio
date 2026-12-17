@@ -1,5 +1,7 @@
 import type { DeepseekToolDelegateFn } from './sandboxTools.ts';
 import type { HubDatabase } from '../db.ts';
+import { classifyFailure, SopDiagnosisRequested, type FailureHandler } from '../deliveryFailure.ts';
+import { extractJsonObject } from '../jsonExtract.ts';
 import type { DriverUsageMetrics, ImageAttachment, RoleBinding, RoleSlotId } from '../types.ts';
 import { runAntigravityBridgeDriver } from './agyBridgeDriver.ts';
 import { runApiHarnessDriver } from './apiHarnessDriver.ts';
@@ -41,6 +43,7 @@ export interface RoleTurnOptions {
   extraEnv?: Record<string, string>;
   enableAutoFailover?: boolean;
   onUsage?: RoleUsageObserver;
+  onDeliveryFailure?: FailureHandler;
   onBeforeInvoke?: (slotId: RoleSlotId) => void;
   onFailover?: (fromDesc: string, toDesc: string, errMsg: string) => void;
   signal?: AbortSignal;
@@ -49,21 +52,34 @@ export interface RoleTurnOptions {
   onDelta?: (text: string) => void;
 }
 
-const FAILOVER_ERROR_PATTERNS = [
-  /\b429\b/i,
-  /quota/i,
-  /rate[\s_-]?limit/i,
-  /exhausted/i,
-  /overloaded/i,
-  /\b503\b/i,
-  /timeout|timed?\s*out/i,
-  /未在系统\s*PATH\s*中检测到/i,
-  /未找到 DeepSeek CLI/,
-];
-
-function isFailoverEligibleError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return FAILOVER_ERROR_PATTERNS.some((re) => re.test(msg));
+function verifyDelivery(opts: RoleTurnOptions, result: DriverInvokeResult) {
+  if (result.truncated) throw new Error('模型输出被截断');
+  if (!result.finalText?.trim()) throw new Error('模型空回复');
+  if (!opts.onDeliveryFailure) return;
+  const tag = opts.purposeTag;
+  if (tag === 'stage1_plan' || tag === 'stage1_plan_revision_carbon') {
+    const plan = extractJsonObject<{ rounds?: unknown[]; workflowToolCalls?: unknown[] }>(result.finalText, {});
+    const toolRequest = Array.isArray(plan?.workflowToolCalls) && plan.workflowToolCalls.length && opts.workflowToolDelegates;
+    if (!toolRequest && (!Array.isArray(plan?.rounds) || !plan.rounds.length ||
+        plan.rounds.some(round => !round || typeof round !== 'object' || Array.isArray(round)))) {
+      throw new Error('方案回复缺少有效结构');
+    }
+  }
+  if (tag === 'final_audit_astra' || tag === 'sop_post_audit_astra') {
+    const verdict = extractJsonObject<{ passed?: boolean }>(result.finalText, {});
+    if (typeof verdict?.passed !== 'boolean') throw new Error('终审回复缺少有效结构');
+  }
+  if (tag === 'sop_pre_destructive_audit' || tag === 'sop_post_audit_carbon') {
+    const verdict = extractJsonObject<{ approved?: boolean }>(result.finalText, {});
+    if (typeof verdict?.approved !== 'boolean') throw new Error('SOP 审计回复缺少有效结构');
+  }
+  if (/^(stage1_plan_audit_|cross_review_)(carbon|astra|claude)$/.test(tag)) {
+    const verdict = extractJsonObject<{ approved?: boolean; passed?: boolean; findings?: unknown[] }>(result.finalText, {});
+    if (typeof (verdict?.approved ?? verdict?.passed) !== 'boolean' || !Array.isArray(verdict.findings) ||
+        verdict.findings.some(finding => !finding || typeof finding !== 'object' || Array.isArray(finding))) {
+      throw new Error('审查回复缺少有效结构');
+    }
+  }
 }
 
 async function dispatchSingleBinding(
@@ -72,7 +88,7 @@ async function dispatchSingleBinding(
   effectiveUserPrompt: string,
   isPrimaryAttempt: boolean,
 ): Promise<DriverInvokeResult> {
-  if (isPrimaryAttempt && effectiveUserPrompt.includes('[SIM_PRIMARY_429]')) {
+  if (isPrimaryAttempt && binding.channel === 'dry_run_sim' && effectiveUserPrompt.includes('[SIM_PRIMARY_429]')) {
     throw new Error('HTTP 429 Rate limit / quota exhausted');
   }
 
@@ -152,56 +168,52 @@ async function dispatchSingleBinding(
 }
 
 export async function invokeRoleAgent(opts: RoleTurnOptions): Promise<DriverInvokeResult> {
-  opts.signal?.throwIfAborted();
-  opts.onBeforeInvoke?.(opts.slotId);
-  const invoke = async (binding: RoleBinding, prompt: string, isPrimary: boolean) => {
+  let binding = opts.binding;
+  let repeated = false;
+  while (true) {
     opts.signal?.throwIfAborted();
+    opts.onBeforeInvoke?.(opts.slotId);
     const startedAtMs = Date.now();
-    const result = await dispatchSingleBinding(opts, binding, prompt, isPrimary);
-    opts.signal?.throwIfAborted();
-    if (result.usage && opts.onUsage) {
-      const agent = opts.db.resolveModelSpec(binding.modelSpecId).displayName;
-      opts.onUsage(result.usage, agent, opts.purposeTag, startedAtMs);
+    const primary = binding === opts.binding;
+    const prompt = primary || binding.channel !== 'dry_run_sim' ? opts.userPrompt : opts.userPrompt.replace(/\[SIM_PRIMARY_429\]/g, '').trim();
+    const spec = opts.db.resolveModelSpec(binding.modelSpecId);
+    const name = binding.customModelOverride || spec.displayName;
+    try {
+      const result = await dispatchSingleBinding(opts, binding, prompt, primary);
+      opts.signal?.throwIfAborted();
+      if (result.usage) opts.onUsage?.(result.usage, name, opts.purposeTag, startedAtMs);
+      verifyDelivery(opts, result);
+      return result;
+    } catch (error) {
+      if (!opts.onDeliveryFailure || opts.signal?.aborted || error instanceof SopDiagnosisRequested ||
+          /Scope Guard|路径越界|sandbox escape/i.test(String(error))) throw error;
+      const { reason, kind } = classifyFailure(error);
+      const irreversible = opts.purposeTag === 'sop_execute_destructive';
+      const nextId = binding.fallbackModelSpecId?.trim() || binding.modelSpecId;
+      const nextChannel = binding.fallbackChannel || binding.channel;
+      const canSwitch = opts.enableAutoFailover !== false && spec.vendor !== 'local' && !binding.modelSpecId.startsWith('local:') &&
+        (nextId !== binding.modelSpecId || nextChannel !== binding.channel) &&
+        (binding.channel === 'dry_run_sim') === (nextChannel === 'dry_run_sim');
+      const automatic = repeated || irreversible ? 'pause'
+        : canSwitch && ['quota', 'transient', 'incomplete', 'configuration'].includes(kind) ? 'fallback'
+        : kind === 'transient' || kind === 'incomplete' ? 'retry'
+        : opts.purposeTag === 'sop_execute_non_destructive' && kind === 'other' && spec.vendor !== 'local' && opts.enableAutoFailover !== false ? 'diagnose'
+        : 'pause';
+      const channels = { api_harness: 'API', cli_sdk: 'CLI / SDK', dry_run_sim: '演练' };
+      const fallback = automatic === 'fallback' ? `${opts.db.resolveModelSpec(nextId).displayName} (${channels[nextChannel]})` : undefined;
+      const choice = await opts.onDeliveryFailure({ model: name, slot: opts.slotId, reason, automatic, fallback, repeated, irreversible });
+      opts.signal?.throwIfAborted();
+      const decision = choice === 'auto' ? automatic : choice;
+      if (decision === 'pause') throw error;
+      if (decision === 'diagnose') throw new SopDiagnosisRequested(reason);
+      if (decision === 'fallback') {
+        opts.onFailover?.(`${name} (${binding.channel})`, fallback!, reason);
+        binding = { ...binding, modelSpecId: nextId, channel: nextChannel,
+          customModelOverride: binding.fallbackModelSpecId?.trim() ? undefined : binding.customModelOverride,
+          fallbackModelSpecId: undefined, fallbackChannel: undefined };
+      }
+      repeated = true;
     }
-    return result;
-  };
-
-  try {
-    return await invoke(opts.binding, opts.userPrompt, true);
-  } catch (err: unknown) {
-    if (opts.signal?.aborted) {
-      throw err;
-    }
-
-    const hasFallback = Boolean(
-      opts.binding.fallbackModelSpecId?.trim() || opts.binding.fallbackChannel,
-    );
-    if (opts.binding.modelSpecId.startsWith('local:') || opts.db.resolveModelSpec(opts.binding.modelSpecId).vendor === 'local'
-      || opts.enableAutoFailover === false || !hasFallback || !isFailoverEligibleError(err)) {
-      throw err;
-    }
-
-    const fallbackBinding: RoleBinding = {
-      ...opts.binding,
-      modelSpecId: opts.binding.fallbackModelSpecId?.trim() || opts.binding.modelSpecId,
-      channel: opts.binding.fallbackChannel || opts.binding.channel,
-      customModelOverride: opts.binding.fallbackModelSpecId?.trim()
-        ? undefined
-        : opts.binding.customModelOverride,
-      fallbackModelSpecId: undefined,
-      fallbackChannel: undefined,
-    };
-
-    const primarySpec = opts.db.resolveModelSpec(opts.binding.modelSpecId);
-    const fallbackSpec = opts.db.resolveModelSpec(fallbackBinding.modelSpecId);
-    const fromDesc = `${primarySpec.displayName} (${opts.binding.channel})`;
-    const toDesc = `${fallbackSpec.displayName} (${fallbackBinding.channel})`;
-    const errMsg = err instanceof Error ? err.message : String(err);
-
-    opts.onFailover?.(fromDesc, toDesc, errMsg);
-
-    const sanitizedPrompt = opts.userPrompt.replace(/\[SIM_PRIMARY_429\]/g, '').trim();
-    return invoke(fallbackBinding, sanitizedPrompt, false);
   }
 }
 
