@@ -23,16 +23,25 @@
 
 | 系统 | 推荐 | 备选 |
 | --- | --- | --- |
-| Windows x64 | [EXE 安装](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-windows-x64-setup.exe) | [ZIP 便携](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-windows-x64.zip) |
-| macOS M 系列 | [DMG](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-macos-arm64.dmg) | [ZIP](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-macos-arm64.zip) |
-| Linux x64 | [DEB](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-linux-x64.deb) | [AppImage](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/Trio-v1.3.0-linux-x64.AppImage) |
+| Windows x64 | [EXE 安装](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-windows-x64-setup.exe) | [ZIP 便携](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-windows-x64.zip) |
+| macOS M 系列 | [DMG](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-macos-arm64.dmg) | [ZIP](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-macos-arm64.zip) |
+| Linux x64 | [DEB](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-linux-x64.deb) | [AppImage](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/Trio-v1.4.0-linux-x64.AppImage) |
 
-表中是 [v1.3.0 正式版](https://github.com/ZaneLiu114514/Trio/releases/tag/v1.3.0)，不需要装 Node.js。**视频和配图来自新版源码**，安装版的默认分工和模型名称有所不同。[查看最新发布](https://github.com/ZaneLiu114514/Trio/releases/latest) · [从源码运行](#从源码运行)
+表中是 [v1.4.0 正式版](https://github.com/ZaneLiu114514/Trio/releases/tag/v1.4.0)，不需要装 Node.js。**视频和配图来自新版源码**，展示的 Carbon 拆单、Neon 契约复核及 GPT-6.3 Astra 已包含在本版中。[查看最新发布](https://github.com/ZaneLiu114514/Trio/releases/latest) · [从源码运行](#从源码运行)
+
+### v1.4.0 更新内容
+
+- 需要分阶段拆解和持续跟进的任务交给 Carbon 指挥；Neon 直接处理轻改，并按原始需求复核接口、边界与验证证据。
+- 前后端可以由 GPT-6.3 Astra 和 Claude Opus 在独立 Git 工作树并行实现，再由不同模型独立检查。
+- 更新 README，加入 88 秒实机演示、白板演练和适配手机的配图。
+- 已保存的工作流仍保留显式模型绑定。切到新版分工时，新建对话并选择智能路由或新版模板。
+
+查看[完整更新记录](./docs/releases/v1.4.0.md)、[工作流手册](./WORKFLOWS.md)和代码入口。安装包不含用于发布演示视频的制作工程。
 
 <details>
 <summary><strong>安装、系统安全提示和文件校验</strong></summary>
 
-**下载校验**：Windows 版未做代码签名，macOS 版仅有临时签名，未经 Apple Developer ID 签名和公证，系统可能提示或阻止打开。请核对 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.3.0/SHA256SUMS.txt)：Windows 用 `Get-FileHash -Algorithm SHA256 文件路径`，macOS 用 `shasum -a 256 文件路径`，Linux 用 `sha256sum 文件路径`。GitHub 自动生成的 **Source code** 压缩包只含源码。
+**下载校验**：Windows 版未做代码签名，macOS 版仅有临时签名，未经 Apple Developer ID 签名和公证，系统可能提示或阻止打开。请核对 [SHA256SUMS.txt](https://github.com/ZaneLiu114514/Trio/releases/download/v1.4.0/SHA256SUMS.txt)：Windows 用 `Get-FileHash -Algorithm SHA256 文件路径`，macOS 用 `shasum -a 256 文件路径`，Linux 用 `sha256sum 文件路径`。GitHub 自动生成的 **Source code** 压缩包只含源码。
 
 **Windows 安装提示**：请选择新文件夹、空文件夹或已有的 Trio 目录。首次安装默认只勾选开始菜单，可另选桌面快捷方式。自动更新沿用原路径，不会重新创建已删除的快捷方式。
 
