@@ -3,6 +3,7 @@ import type { HubDatabase } from '../db.ts';
 import { classifyFailure, SopDiagnosisRequested, type FailureHandler } from '../deliveryFailure.ts';
 import { extractJsonObject } from '../jsonExtract.ts';
 import type { DriverUsageMetrics, ImageAttachment, RoleBinding, RoleSlotId } from '../types.ts';
+import { normalizeModelBinding } from '../modelAliases.ts';
 import { runAntigravityBridgeDriver } from './agyBridgeDriver.ts';
 import { runApiHarnessDriver } from './apiHarnessDriver.ts';
 import {
@@ -168,13 +169,14 @@ async function dispatchSingleBinding(
 }
 
 export async function invokeRoleAgent(opts: RoleTurnOptions): Promise<DriverInvokeResult> {
-  let binding = opts.binding;
+  const original = normalizeModelBinding(opts.binding);
+  let binding = original;
   let repeated = false;
   while (true) {
     opts.signal?.throwIfAborted();
     opts.onBeforeInvoke?.(opts.slotId);
     const startedAtMs = Date.now();
-    const primary = binding === opts.binding;
+    const primary = binding === original;
     const prompt = primary || binding.channel !== 'dry_run_sim' ? opts.userPrompt : opts.userPrompt.replace(/\[SIM_PRIMARY_429\]/g, '').trim();
     const spec = opts.db.resolveModelSpec(binding.modelSpecId);
     const name = binding.customModelOverride || spec.displayName;

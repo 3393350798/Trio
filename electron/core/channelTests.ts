@@ -1,5 +1,5 @@
 export const CHANNEL_GROUPS = [
-  { name: 'OpenAI', api: 'openai', cli: 'codex', launcher: 'Codex', model: 'sol' },
+  { name: 'OpenAI', api: 'openai', cli: 'codex', launcher: 'Codex', model: 'astra' },
   { name: 'Claude', api: 'anthropic', cli: 'claude', launcher: 'Claude Code', model: 'claude-opus-5-5' },
   { name: 'Gemini', api: 'gemini', cli: 'antigravity', launcher: 'Antigravity', model: 'carbon' },
   { name: 'DeepSeek', api: 'deepseek', cli: 'dsh', launcher: 'dsh', model: 'deepseek' },

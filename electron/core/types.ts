@@ -18,7 +18,7 @@ export interface SessionStageConfig {
   enablePlanAudit: boolean;         // Stage 1B: Claude × Gemini × GPT 方案共识严审
   enableAutoChore?: boolean;        // 兼容旧记录，归一化为 false
   enableMainExecution: boolean;     // Stage 2: 主体编码
-  executionStyle: ExecutionStyle;   // 协同(A/B) | 仅Neon直出 | 仅Sol直出
+  executionStyle: ExecutionStyle;   // 协同(A/B) | 仅Neon直出 | 仅Astra直出
   enableArchReview: boolean;        // Stage 3A: Carbon 架构盲审
   enableAlgoReview: boolean;        // Stage 3B: Astra 核心与算法盲审
   enableClaudeReview: boolean;      // Stage 3C: Claude 工程与安全盲审
@@ -210,7 +210,7 @@ export interface SopPlaybook {
 }
 
 export interface GlobalCredentials {
-  /** OpenAI / 兼容中转 API 配置 (用于 Sol / Astra 或其他兼容模型 API 通道) */
+  /** OpenAI / 兼容中转 API 配置 (用于 GPT-6.3 Astra 或其他兼容模型 API 通道) */
   openaiApiKey: string;
   openaiBaseUrl: string;
   /** Google Gemini API 配置 (用于 Carbon / Neon 等 API 通道) */
@@ -240,7 +240,7 @@ export interface RoundSpec {
   deepseekAutoTasks: string[];
   /** 方案 A 下 Neon 负责的前端/通用/集成任务，或方案 B 下 Neon 督导的总目标 */
   neonTasks: string[];
-  /** 方案 A 下 Sol 负责的后端模块任务，或方案 B 下 Sol 的重点施工项 */
+  /** 方案 A 下 Astra 负责的后端模块任务，或方案 B 下 Astra 的重点施工项 */
   solBackendTasks: string[];
   /** 本轮重点关注的算法复杂度/边界/并发核心路径（供 Astra 专项审计） */
   algorithmAuditFocus: string[];

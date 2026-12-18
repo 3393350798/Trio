@@ -35,7 +35,7 @@ export const SLOT_SHORT_LABELS: Record<
   planner: { code: 'S1', name: 'Carbon', role: '架构规划' },
   auto_chore: { code: 'TOOL', name: 'DeepSeek', role: '按需自动化工具' },
   executor_lead: { code: 'S2A', name: 'Neon', role: '主执行 / 指挥官' },
-  backend_builder: { code: 'S2B', name: 'Sol', role: '后端 / 全量施工' },
+  backend_builder: { code: 'S2B', name: 'Astra', role: '后端 / 全量施工' },
   reviewer_claude: { code: 'S1B/3C', name: 'Claude', role: '工程与安全盲审' },
   reviewer_arch: { code: 'S3A', name: 'Carbon', role: '架构盲审' },
   auditor_algo_core: { code: 'S3B/4', name: 'Astra', role: '核心与算法审计' },

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { canonicalModelId, normalizeModelBinding } from './modelAliases.ts';
 import { isFailureAction, type FailurePolicy } from './deliveryFailure.ts';
 import { normalizeWorkflowGraph, normalizeWorkflowNode, type WorkflowNode, type WorkflowGraph } from './workflowGraph.ts';
 import {
@@ -92,7 +93,11 @@ function normalizeRoleBindings(
   const channel = bindings?.reviewer_arch?.channel ?? bindings?.auditor_algo_core?.channel ?? 'cli_sdk';
   const defaults = createDefaultRoleBindings();
   defaults.reviewer_claude.channel = channel;
-  return { ...defaults, ...bindings };
+  for (const slot of Object.keys(defaults) as RoleSlotId[]) {
+    const binding = bindings?.[slot];
+    if (binding) defaults[slot] = normalizeModelBinding(binding);
+  }
+  return defaults;
 }
 
 export class HubDatabase {
@@ -258,10 +263,10 @@ export class HubDatabase {
         ...current.credentials,
         ...(partial.credentials || {}),
       },
-      defaultRoleBindings: {
+      defaultRoleBindings: normalizeRoleBindings({
         ...current.defaultRoleBindings,
         ...(partial.defaultRoleBindings || {}),
-      },
+      }),
       defaultSwitches: mergedSwitches,
       defaultStageConfig: partial.defaultStageConfig
         ? normalizeStageConfig(partial.defaultStageConfig, mergedSwitches)
@@ -300,7 +305,8 @@ export class HubDatabase {
 
   resolveModelSpec(modelSpecId: string): ModelSpec {
     const all = this.getAllModels();
-    const found = all.find((m) => m.id === modelSpecId);
+    const id = canonicalModelId(modelSpecId);
+    const found = all.find((m) => m.id === id);
     if (found) return found;
     return {
       id: modelSpecId,
@@ -318,6 +324,7 @@ export class HubDatabase {
 
   private normalizeRun(raw: TaskRun): TaskRun {
     raw.roleBindings = normalizeRoleBindings(raw.roleBindings);
+    for (const node of raw.workflowGraph?.nodes ?? []) node.config = normalizeModelBinding(node.config);
     raw.stageConfig = normalizeStageConfig(raw.stageConfig, raw.switches);
     return raw;
   }

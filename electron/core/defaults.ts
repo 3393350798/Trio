@@ -1,4 +1,5 @@
 import { defaultPython } from './platform.ts';
+import { ASTRA_MODEL_ID } from './modelAliases.ts';
 import type {
   AutomationSwitches,
   GlobalCredentials,
@@ -34,43 +35,25 @@ export const BUILTIN_MODELS: ModelSpec[] = [
     preferredCliDriver: 'antigravity_sdk',
     preferredApiProtocol: 'gemini_native',
     defaultThinking: 'high',
-    description: 'Google 高吞吐主力研发模型：擅长前端/全栈快速交付、合流联调与主从任务指挥',
-  },
-  {
-    id: 'sol',
-    displayName: 'GPT-6.2 Sol',
-    vendor: 'openai',
-    familyBadge: 'GPT-6.2 · Engineering Workhorse',
-    cliModelId: 'gpt-6.2-sol',
-    apiModelId: 'gpt-6.2-sol',
-    preferredCliDriver: 'codex_cli',
-    preferredApiProtocol: 'openai_compatible',
-    defaultThinking: 'high',
-    description: 'OpenAI 工程主力编码模型：擅长后端服务模块、数据结构与高可靠业务代码实现',
+    description: '负责理解需求、拆分任务和协调前后端，也可直接处理轻量文案修改',
   },
   {
     id: 'astra',
-    displayName: 'GPT-6.2 Astra',
+    displayName: 'GPT-6.3 Astra',
     vendor: 'openai',
-    familyBadge: 'GPT-6.2 · Frontier Auditor',
-    cliModelId: 'gpt-6.2-astra',
-    apiModelId: 'gpt-6.2-astra',
+    familyBadge: 'GPT-6.3 · Engineering & Reasoning',
+    cliModelId: ASTRA_MODEL_ID,
+    apiModelId: ASTRA_MODEL_ID,
     preferredCliDriver: 'codex_cli',
     preferredApiProtocol: 'openai_compatible',
     defaultThinking: 'max',
-    description: 'OpenAI 顶级推理与科学旗舰：专精核心逻辑审核、算法复杂度/边界/并发安全审计',
+    description: '默认编码与推理模型：负责工程实现、后端与算法，也可单独承担核心逻辑和并发边界审计',
   },
   {
     id: 'fable', displayName: 'Claude Fable 5.2', vendor: 'anthropic',
     familyBadge: 'Claude 5.2 · Frontier Auditor', cliModelId: 'claude-fable-5-2', apiModelId: 'claude-fable-5-2',
     preferredCliDriver: 'claude_cli', preferredApiProtocol: 'anthropic_native', defaultThinking: 'high',
     description: '方案、工程与安全审计',
-  },
-  {
-    id: 'terra', displayName: 'GPT-6.1 Terra', vendor: 'openai',
-    familyBadge: 'GPT-6.1 · Balanced Flagship', cliModelId: 'gpt-6.1-terra', apiModelId: 'gpt-6.1-terra',
-    preferredCliDriver: 'codex_cli', preferredApiProtocol: 'openai_compatible', defaultThinking: 'high',
-    description: '通用规划与工程执行',
   },
   {
     id: 'deepseek',
@@ -118,7 +101,7 @@ export const BUILTIN_MODELS: ModelSpec[] = [
     preferredCliDriver: 'claude_cli',
     preferredApiProtocol: 'anthropic_native',
     defaultThinking: 'high',
-    description: '工程与安全评审模型，支持 Claude Code CLI、Antigravity CLI / SDK、Anthropic Messages API 和兼容中转',
+    description: '负责前端界面与交互实现，也可参与工程评审。支持 Claude Code、Antigravity、Anthropic API 和兼容中转',
   },
   {
     id: 'claude-sonnet-5-5',
@@ -163,7 +146,7 @@ export const ROLE_SLOT_META: Record<
   },
   executor_lead: {
     title: 'Stage 2 · 主执行 / 指挥官',
-    schemeASubtitle: 'Tech Lead 拆单指挥 Sol 并内审验收',
+    schemeASubtitle: 'Tech Lead 拆单指挥 Astra 并内审验收',
     schemeBSubtitle: '执行非后端模块 + 前后端合流联调',
     badgeColor: 'cyan',
   },
@@ -217,7 +200,7 @@ export function createDefaultRoleBindings(
     },
     backend_builder: {
       slotId: 'backend_builder',
-      modelSpecId: 'sol',
+      modelSpecId: 'astra',
       channel: defaultChannel,
       thinkingLevel: 'high',
     },
@@ -316,16 +299,16 @@ export const TOPOLOGY_PRESETS: Record<
 > = {
   scheme_a: {
     id: 'scheme_a',
-    name: '方案 A · 主从总包指挥 (Neon 指挥 Sol)',
-    shortTag: '方案 A：Neon 指挥 Sol',
+    name: '方案 A · 主从总包指挥 (Neon 指挥 Astra)',
+    shortTag: '方案 A：Neon 指挥 Astra',
     description:
-      'Carbon 制定顶层方案（严审模式开启三方方案共审） → Neon 作为 Tech Lead 拆单并督导 Sol 完成全部编码（主环节可按需调用 DeepSeek 工具） → Claude × Gemini × GPT 三方盲审与算法审计',
+      'Carbon 制定顶层方案（严审模式开启三方方案共审） → Neon 作为 Tech Lead 拆单并督导 Astra 完成全部编码（主环节可按需调用 DeepSeek 工具） → Claude × Gemini × GPT 三方盲审与算法审计',
   },
   scheme_b: {
     id: 'scheme_b',
-    name: '方案 B · 双核分治协同 (Neon 执行 + Sol 后端模块)',
-    shortTag: '方案 B：Neon + Sol 分治',
+    name: '方案 B · 双核分治协同 (Neon 执行 + Astra 后端模块)',
+    shortTag: '方案 B：Neon + Astra 分治',
     description:
-      'Carbon 制定顶层方案与接口契约 → Sol 在独立 Worktree 实现后端，Neon 并行完成其余模块并负责集成（主环节可按需调用 DeepSeek 工具） → Claude × Gemini × GPT 三方盲审',
+      'Carbon 制定顶层方案与接口契约 → Astra 在独立 Worktree 实现后端，Neon 并行完成其余模块并负责集成（主环节可按需调用 DeepSeek 工具） → Claude × Gemini × GPT 三方盲审',
   },
 };

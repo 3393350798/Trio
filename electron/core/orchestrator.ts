@@ -11,6 +11,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { runCleanRoomDualCrossReview } from './crossReview.ts';
 import type { HubDatabase } from './db.ts';
+import { normalizeModelBinding } from './modelAliases.ts';
 import {
   applyStageConfigPatch,
   countEnabledStages,
@@ -241,7 +242,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     }
 
     // Remember user's preferred defaults (preserve existing lastRepoPath if ops run had blank repo)
-    this.db.saveConfig({
+    const { defaultRoleBindings } = this.db.saveConfig({
       ...(hasExplicitRepo ? { lastRepoPath: effectiveRepoPath } : {}),
       defaultTopology: params.topology,
       defaultRoleBindings: params.roleBindings,
@@ -272,7 +273,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         : effectiveStageConfig.enablePlanning
           ? '已创建隔离 Git Worktree 沙箱，准备启动 Stage 1 顶层方案设计...'
           : `已创建隔离 Git Worktree 沙箱，按【${stageLabel}】配置跳过规划直接执行...`,
-      roleBindings: structuredClone(params.roleBindings),
+      roleBindings: structuredClone(defaultRoleBindings),
       switches: effectiveSwitches,
       stageConfig: effectiveStageConfig,
       currentRoundIndex: 0,
@@ -290,7 +291,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
       followUps: [],
       pendingQueue: [],
       executionMode: workflowGraph ? 'workflow_graph' : matchedSop ? 'deepseek_sop' : 'standard',
-      workflowGraph: workflowGraph ?? buildGraphFromLegacyConfig(effectiveStageConfig, params.topology, params.roleBindings, effectiveSwitches),
+      workflowGraph: workflowGraph ?? buildGraphFromLegacyConfig(effectiveStageConfig, params.topology, defaultRoleBindings, effectiveSwitches),
       matchedSopId: matchedSop?.id,
       matchedSopName: matchedSop?.name,
       maskedSecretsCount: secretCount > 0 ? secretCount : undefined,
@@ -326,8 +327,8 @@ export class ControlPlaneOrchestrator extends EventEmitter {
         '任务沙箱已就绪',
         `源分支: ${run.sourceBranch} (${run.baselineSha.slice(0, 8)}) → 隔离分支: ${run.integrationBranch}\n拓扑模式: ${
           run.topology === 'scheme_a'
-            ? '方案 A (Neon 指挥 Sol 全包)'
-            : '方案 B (Neon + Sol 并行分治)'
+            ? '方案 A (Neon 指挥 Astra 全包)'
+            : '方案 B (Neon + Astra 并行分治)'
         }`,
       );
     }
@@ -470,11 +471,11 @@ export class ControlPlaneOrchestrator extends EventEmitter {
     patch: Partial<RoleBinding>,
   ): TaskRun {
     const run = this.mustGetRun(runId);
-    run.roleBindings[slotId] = {
+    run.roleBindings[slotId] = normalizeModelBinding({
       ...run.roleBindings[slotId],
       ...patch,
       slotId,
-    };
+    });
     const spec = this.db.resolveModelSpec(run.roleBindings[slotId].modelSpecId);
     this.emitTelemetry(
       run,
@@ -499,8 +500,8 @@ export class ControlPlaneOrchestrator extends EventEmitter {
       'phase',
       `编排拓扑已切换 → ${topology === 'scheme_a' ? '方案 A' : '方案 B'}`,
       topology === 'scheme_a'
-        ? '后续轮次将采用方案 A (Neon 指挥 Sol 全包)。'
-        : '后续轮次将采用方案 B (Neon + Sol 并行分治)。',
+        ? '后续轮次将采用方案 A (Neon 指挥 Astra 全包)。'
+        : '后续轮次将采用方案 B (Neon + Astra 并行分治)。',
     );
     this.broadcastRun(run);
     return run;
@@ -1770,10 +1771,10 @@ export class ControlPlaneOrchestrator extends EventEmitter {
               : attemptStageCfg.executionStyle === 'lead_only'
                 ? '仅 Neon 单模型直出'
                 : attemptStageCfg.executionStyle === 'builder_only'
-                  ? '仅 Sol 单模型直出'
+                  ? '仅 Astra 单模型直出'
                   : run.topology === 'scheme_a'
-                    ? '方案 A: Neon 指挥 Sol'
-                    : '方案 B (Neon + Sol 并行分治)';
+                    ? '方案 A: Neon 指挥 Astra'
+                    : '方案 B (Neon + Astra 并行分治)';
 
             run.status = 'executing_round';
             roundRec.status = reworkFindings ? 'reworking' : 'executing';
@@ -1921,7 +1922,7 @@ export class ControlPlaneOrchestrator extends EventEmitter {
                   });
                 }
               } else {
-                // Single-model direct execution: lead_only (Neon) or builder_only (Sol)
+                // Single-model direct execution: lead_only (Neon) or builder_only (Astra)
                 const targetSlot: 'executor_lead' | 'backend_builder' =
                   attemptStageCfg.executionStyle === 'builder_only'
                     ? 'backend_builder'

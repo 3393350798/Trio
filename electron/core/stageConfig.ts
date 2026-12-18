@@ -15,7 +15,7 @@ export const STAGE_PRESETS: Record<NamedStagePresetId, StagePresetDefinition> = 
     id: 'full_rigor',
     name: '全流程严审',
     shortTag: '全流程',
-    description: 'Carbon 规划 + Gemini×GPT×Claude 三方方案共审 → Neon 指挥 Sol 执行（可随时触发 DeepSeek 工具） → Gemini×GPT×Claude 三盲会审 → Astra 终局审计',
+    description: 'Carbon 规划 + Gemini×GPT×Claude 三方方案共审 → Neon 指挥 Astra 执行（可随时触发 DeepSeek 工具） → Gemini×GPT×Claude 三盲会审 → Astra 终局审计',
     config: {
       presetId: 'full_rigor',
       enablePlanning: true,
@@ -33,7 +33,7 @@ export const STAGE_PRESETS: Record<NamedStagePresetId, StagePresetDefinition> = 
     id: 'standard_dev',
     name: '标准研发',
     shortTag: '标准',
-    description: 'Carbon 规划 → Neon/Sol 协同编码 → Gemini×GPT×Claude 三盲会审',
+    description: 'Carbon 规划 → Neon/Astra 协同编码 → Gemini×GPT×Claude 三盲会审',
     config: {
       presetId: 'standard_dev',
       enablePlanning: true,

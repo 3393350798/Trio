@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { LocalModelSettings } from './LocalModelSettings';
 import { ChannelTestPanel } from './ChannelTestPanel';
+import { canonicalModelId } from '../../electron/core/modelAliases.ts';
 import { UpdatePanel } from './UpdatePanel';
 import type { UpdateState } from '../../electron/core/updater.ts';
 import {
@@ -343,7 +344,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const addCustomModel = () => {
     const id = newModelId.trim();
     if (!id) return;
-    if (customModels.some((m) => m.id === id)) return;
+    if (id.startsWith('local:') || canonicalModelId(id) !== id || [...builtinModels, ...customModels].some(model => model.id === id)) {
+      window.alert('模型 ID 已存在或属于内置、本机模型的保留名称，请更换 ID。');
+      return;
+    }
     const spec: ModelSpec = {
       id,
       displayName: newDisplayName.trim() || id,
@@ -581,7 +585,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] text-zinc-400 mb-1">
-                      Codex CLI 路径（Sol / Astra 本地 CLI）
+                      Codex CLI 路径（GPT-6.3 Astra）
                     </label>
                     <input
                       type="text"

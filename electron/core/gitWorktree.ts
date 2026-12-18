@@ -299,7 +299,7 @@ export class GitWorktreeManager {
   }
 
   /**
-   * Creates an isolated secondary Git worktree for Sol Backend Specialist in Scheme A.
+   * Creates an isolated secondary Git worktree for Astra Backend Specialist in Scheme A.
    */
   async createChildWorktree(
     repoPath: string,
@@ -391,7 +391,7 @@ export class GitWorktreeManager {
   }
 
   /**
-   * Merges a child branch (e.g. Sol's backend branch) into the main integration worktree.
+   * Merges a child branch (e.g. Astra's backend branch) into the main integration worktree.
    */
   async mergeBranchIntoWorktree(
     integrationWorktreePath: string,

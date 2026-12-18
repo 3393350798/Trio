@@ -21,7 +21,7 @@ export interface SandboxPermissionPolicy {
   allowShellCommands: boolean;
   /** Optional prefix allowlist for Scheme B scoped ownership (empty = any path inside worktree) */
   allowedWritePrefixes?: string[];
-  /** Optional prefix denylist (e.g. prevent Neon general phase from overwriting Sol backend paths) */
+  /** Optional prefix denylist (e.g. prevent Neon general phase from overwriting Astra backend paths) */
   blockedWritePrefixes?: string[];
   /** Optional in-memory secret environment variables injected into shell commands */
   extraEnv?: Record<string, string>;
