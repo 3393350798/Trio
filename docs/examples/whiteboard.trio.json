@@ -29,7 +29,7 @@
         "bypassed": false,
         "collapsed": false,
         "config": {
-          "modelSpecId": "neon",
+          "modelSpecId": "carbon",
           "channel": "dry_run_sim",
           "thinkingLevel": "",
           "customPrompt": "先确定便签与操作的标识，再将同步服务分配给 astra，离线队列分配给 opus。",
@@ -104,11 +104,11 @@
         "bypassed": false,
         "collapsed": false,
         "config": {
-          "modelSpecId": "astra",
+          "modelSpecId": "neon",
           "channel": "dry_run_sim",
           "thinkingLevel": "",
           "customPrompt": "检查一条新增操作在网络重试后提交两次是否只写入一次。",
-          "auditFocus": "algorithm"
+          "auditFocus": "architecture"
         }
       },
       {
