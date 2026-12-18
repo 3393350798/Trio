@@ -6,7 +6,7 @@ import { extractJsonObject } from './jsonExtract.ts';
 import {
   buildAstraAlgoAuditPrompts, buildCarbonArchReviewPrompts, buildClaudeEngAuditPrompts,
   buildCrossRebuttalPrompt, buildDeepseekAutoChorePrompts, buildFinalAstraAuditPrompts,
-  buildPlannerPrompts, buildSchemeBCommanderPrompts, buildSchemeBSolWorkerPrompts,
+  buildPlannerPrompts, buildSchemeBCommanderPrompts, buildSchemeBWorkerPrompts,
   buildSingleDirectExecPrompts, buildStage1PlanAuditPrompts, buildStage1PlanRevisionPrompts,
 } from './prompts.ts';
 import type {
@@ -132,7 +132,8 @@ function slotFor(node: WorkflowNode): RoleSlotId {
   if (executionKind(node) === 'tool_agent') return 'auto_chore';
   if (executionKind(node) === 'commander') return 'executor_lead';
   if (executionKind(node) === 'advisor') return 'executor_lead';
-  if (executionKind(node) === 'coder') return node.config.modelSpecId === 'neon' ? 'executor_lead' : 'backend_builder';
+  if (executionKind(node) === 'coder') return node.config.modelSpecId === 'neon' || node.config.modelSpecId === 'claude-opus-5-5'
+    ? 'executor_lead' : 'backend_builder';
   if (executionKind(node) === 'delivery_output' || node.config.auditFocus === 'algorithm') return 'auditor_algo_core';
   return node.config.auditFocus === 'engineering_security' || node.config.auditFocus === 'custom'
     ? 'reviewer_claude' : 'reviewer_arch';
@@ -419,9 +420,12 @@ export async function executeWorkflowGraphRun(initialRun: TaskRun, svc: EngineSe
     run.statusMessage = `${node.title}正在制定方案…`;
     const prompts = revision ? buildStage1PlanRevisionPrompts({
       instruction, plan: revision.plan, findings: revision.findings,
+      workflowReports: run.planAuditHistory?.at(-1)?.workflowReports,
       astraSummary: run.planAuditHistory?.at(-1)?.astraSummary ?? '',
       claudeSummary: run.planAuditHistory?.at(-1)?.claudeSummary ?? '',
     }) : buildPlannerPrompts({ instruction, topology: run.topology,
+      executionNodes: graph.nodes.filter(item => used.has(item.id) && !item.bypassed && ['commander', 'coder'].includes(executionKind(item)))
+        .map(item => `${item.id}（${item.title}）`),
       repoTree: svc.git.buildRepoOverview(run.worktreePath), userFeedback: run.userPlanFeedback,
       projectMemoryBlock: memory() });
     const result = await withTools(node, revision ? 'stage1_plan_revision_carbon' : 'stage1_plan',
@@ -524,7 +528,7 @@ export async function executeWorkflowGraphRun(initialRun: TaskRun, svc: EngineSe
     const strict = node.config.strictMajorBlock !== false;
     const passed = !findings.some((item) => isBlocking(item, strict));
     const attempt = runtime.attempts[node.id] = (runtime.attempts[node.id] ?? 0) + 1;
-    const astra = reports.find((report) => report.reviewerRole === 'auditor_algo_core') ?? reports[0];
+    const astra = reports.find((report) => report.reviewerRole === 'auditor_algo_core');
     const claude = reports.find((report) => report.reviewerRole === 'reviewer_claude');
     (run.planAuditHistory ??= []).push({ iteration: attempt, astraApproved: astra?.approved ?? false,
       astraSummary: astra?.summary ?? '', claudeApproved: claude?.approved ?? true, claudeSummary: claude?.summary ?? '',
@@ -717,18 +721,19 @@ export async function executeWorkflowGraphRun(initialRun: TaskRun, svc: EngineSe
       return typeof directive === 'string' && directive ? [directive] : [];
     });
     const rework = writerFindings(node);
+    const solo = !roundNodes.some(item => item.id !== node.id && !item.bypassed && executionKind(item) === 'coder');
     const settings = { instruction: instructionFor(node), plan, round, projectMemoryBlock: memory(),
       enableDeepseekTool: delegates(node, cwd, true).size > 0 };
-    const prompts = commands.length ? buildSchemeBSolWorkerPrompts({
+    const prompts = commands.length ? buildSchemeBWorkerPrompts({
       ...settings, neonDirective: [...commands, ...(rework?.length
         ? ['强制整改清单\n' + rework.map((item) => `${item.file}: ${item.suggestedFix}`).join('\n')] : [])].join('\n'),
-    }) : buildSingleDirectExecPrompts({ ...settings,
+    }) : buildSingleDirectExecPrompts({ ...settings, includeAllTasks: solo,
       targetSlot: slotFor(node) === 'executor_lead' ? 'executor_lead' : 'backend_builder', reworkFindings: rework });
     const policy = writePolicy(node, true);
     const prefixes = policy.allowedWritePrefixes;
     if (prefixes) prompts.userPrompt += `\n仅允许修改这些工作区路径：${prefixes.join(', ')}。`;
     const before = (await runGit(['rev-parse', 'HEAD'], cwd)).trim();
-    const summary = await withTools(node, commands.length ? 'scheme_b_sol_worker' : 'single_direct_exec', prompts, {
+    const summary = await withTools(node, commands.length ? 'scheme_b_worker' : 'single_direct_exec', prompts, {
       cwd, ...policy, attachments: attachments(),
     });
     const output: Output = { workspace: await workspace(node), plan };

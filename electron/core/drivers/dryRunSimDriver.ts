@@ -283,8 +283,8 @@ async function simulateRoleTurn(
             '生成项目 README.md 接口文档与 config/app.config.json 默认配置文件',
             '生成基础测试桩 tests/priority.smoke.mjs 验证优先级接口契约',
           ],
-          neonTasks: ['实现 frontend/client.ts 接口调用层与联调入口'],
-          solBackendTasks: ['实现 backend/service.ts 核心任务优先级计算与边界防护'],
+          generalTasks: ['实现 frontend/client.ts 接口调用层与联调入口'],
+          backendTasks: ['实现 backend/service.ts 核心任务优先级计算与边界防护'],
           algorithmAuditFocus: ['优先级打分算法的空输入退化处理、数值溢出边界与线性复杂度保证'],
           acceptanceChecklist: ['核心任务接口契约一致，边界防护与验证命令通过'],
           verificationCommands: ['git rev-parse --is-inside-work-tree', 'echo "smoke verification ok"'],
@@ -303,7 +303,7 @@ async function simulateRoleTurn(
     const planOutput = revisingPlan ? {
       ...planJson,
       carbonConfirmedReady: true,
-      revisionSummary: 'Carbon 已采纳 Astra 审计意见并补齐并发幂等与边界不变量，确认方案无误可放行复审。',
+      revisionSummary: 'Carbon 已采纳审计意见并补齐并发幂等与边界不变量，确认方案无误可放行复审。',
     } : planJson;
     const text = '```json\n' + JSON.stringify(planOutput, null, 2) + '\n```';
     ctx.onDelta?.(text);
@@ -349,7 +349,7 @@ async function simulateRoleTurn(
   if (purposeTag === 'custom_agent_advisor') {
     return { finalText: '分析完成 · ' + ctx.userPrompt.slice(0, 3000) };
   }
-  if (purposeTag === 'single_direct_exec' || purposeTag === 'scheme_b_sol_worker') {
+  if (purposeTag === 'single_direct_exec' || purposeTag === 'scheme_b_worker') {
     if (ctx.userPrompt.includes('[SIM_WRITE_BLOCKED]')) {
       const receipt = await executeSandboxTool(ctx.cwd, ctx, 'write_file', { path: 'secrets/blocked.txt', content: 'scope probe' });
       if (receipt.isError) throw new Error(receipt.result);
@@ -371,7 +371,7 @@ async function simulateRoleTurn(
       const code = `// Direct backend build by ${ctx.modelId}${isRework ? ' [rework-verified]' : ''}\nexport interface TaskInput { title: string; priority: number; }\nexport function computePriorityScore(items: TaskInput[]): number {\n  if (!Array.isArray(items) || items.length === 0) return 0;\n  let total = 0;\n  for (const item of items) {\n    const safePriority = Number.isFinite(item.priority) ? Math.max(0, Math.min(100, item.priority)) : 0;\n    total += safePriority;\n  }\n  return Math.round((total / items.length) * 100) / 100;\n}\n`;
       ctx.onToolCall?.('write_file', targetRel);
       fs.writeFileSync(path.join(ctx.cwd, targetRel), code, 'utf-8');
-      const msg = `Sol (${ctx.modelId}) 单模型直出已完成：已落地 ${targetRel}。`;
+      const msg = `${ctx.modelId} 单模型直出已完成：已落地 ${targetRel}。`;
       ctx.onDelta?.(msg);
       return { finalText: msg };
     }
@@ -382,17 +382,17 @@ async function simulateRoleTurn(
     const code = `// Direct build by ${ctx.modelId}${isRework ? ' [rework-verified]' : ''}\nexport interface DirectTaskItem { title: string; priority: number; }\nexport function computeDirectSummary(items: DirectTaskItem[]): { count: number; avgScore: number } {\n  if (!Array.isArray(items) || items.length === 0) return { count: 0, avgScore: 0 };\n  let total = 0;\n  for (const item of items) {\n    total += Number.isFinite(item.priority) ? Math.max(0, Math.min(100, item.priority)) : 0;\n  }\n  return { count: items.length, avgScore: Math.round((total / items.length) * 100) / 100 };\n}\n`;
     ctx.onToolCall?.('write_file', targetRel);
     fs.writeFileSync(path.join(ctx.cwd, targetRel), code, 'utf-8');
-    const msg = `Neon (${ctx.modelId}) 单模型直出已完成：已落地 ${targetRel}。`;
+    const msg = `${ctx.modelId} 单模型直出已完成：已落地 ${targetRel}。`;
     ctx.onDelta?.(msg);
     return { finalText: msg };
   }
 
-  if (purposeTag === 'scheme_a_sol_backend') {
+  if (purposeTag === 'scheme_a_backend') {
     const backendDir = path.join(ctx.cwd, 'backend');
     fs.mkdirSync(backendDir, { recursive: true });
     if (followUp) {
       const target = writeSimFollowUp(ctx, followUp);
-      const msg = `Sol 已完成增量后端模块 ${target} 与边界校验。`;
+      const msg = `${ctx.modelId} 已完成增量后端模块 ${target} 与边界校验。`;
       ctx.onDelta?.(msg);
       return { finalText: msg };
     }
@@ -403,7 +403,7 @@ async function simulateRoleTurn(
     ctx.onToolCall?.('write_file', 'backend/service.ts');
     fs.writeFileSync(path.join(backendDir, 'service.ts'), code, 'utf-8');
     const msg = isRework
-      ? '已按 Astra 与 Carbon 交叉审核意见修复空数组除零异常与 NaN 边界裁剪。'
+      ? '已按交叉审核意见修复空数组除零异常与 NaN 边界裁剪。'
       : '已完成 backend/service.ts 后端核心优先级模块初版实现。';
     ctx.onDelta?.(msg);
     return { finalText: msg };
@@ -438,7 +438,7 @@ async function simulateRoleTurn(
     const decision =
       !alreadyImplemented || (isRework && !ctx.userPrompt.includes('已执行子工单数: 1'))
         ? {
-            action: 'dispatch_to_sol',
+            action: 'dispatch_to_worker',
             directives: workers.length ? directives : undefined,
             deepseekChoreTasks: ctx.invokeDeepseekTool && !alreadyImplemented &&
               ctx.userPrompt.includes('待选 DeepSeek 自动化工具任务') &&
@@ -450,26 +450,26 @@ async function simulateRoleTurn(
               : isRework
                 ? '请修复 backend/service.ts 中空数组除以 0 导致 NaN 的算法边界缺陷，并补充 Number.isFinite 校验。'
                 : '请创建 backend/service.ts 与 frontend/client.ts，严格遵循契约并确保 O(N) 复杂度。',
-            summary: 'Neon 指挥官拆解施工单并派发给 Sol 执行。',
+            summary: 'Neon 指挥官拆解施工单并派发给执行节点。',
           }
         : {
             action: 'approve_round',
             directive: '',
-            summary: 'Neon 指挥官内审确认 Sol 已完成本轮全部施工目标，准予提审。',
+            summary: 'Neon 指挥官内审确认执行节点已完成本轮全部施工目标，准予提审。',
           };
     const text = '```json\n' + JSON.stringify(decision, null, 2) + '\n```';
     ctx.onDelta?.(text);
     return { finalText: text };
   }
 
-  if (purposeTag === 'scheme_b_sol_worker') {
+  if (purposeTag === 'scheme_b_worker') {
     const backendDir = path.join(ctx.cwd, 'backend');
     const feDir = path.join(ctx.cwd, 'frontend');
     const frontOnly = ctx.allowedWritePrefixes?.includes('frontend') || /opus/i.test(ctx.modelId) || ctx.userPrompt.includes('仅负责前端：');
     const backOnly = ctx.allowedWritePrefixes?.includes('backend') || ctx.userPrompt.includes('仅负责后端：');
     if (followUp && !frontOnly) {
       const target = writeSimFollowUp(ctx, followUp);
-      const msg = `Sol 已完成增量后端模块 ${target} 与边界校验。`;
+      const msg = `${ctx.modelId} 已完成增量后端模块 ${target} 与边界校验。`;
       ctx.onDelta?.(msg);
       return { finalText: msg };
     }
@@ -491,7 +491,7 @@ async function simulateRoleTurn(
         'utf-8',
       );
     }
-    const msg = 'Sol 已按 Neon 指挥官指令完成全量模块编码与自检。';
+    const msg = `${ctx.modelId} 已按指令完成所分配模块的编码与自检。`;
     ctx.onDelta?.(msg);
     return { finalText: msg };
   }

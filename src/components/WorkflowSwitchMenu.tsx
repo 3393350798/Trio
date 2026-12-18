@@ -34,7 +34,7 @@ export function WorkflowSwitchMenu({ graph, library, channel, onSelect, onSetCha
   const [position, setPosition] = useState<CSSProperties>({});
   type Tier = 'tier1' | 'tier2' | 'tier3' | 'custom';
   const groups: [Tier, string, string][] = [
-    ['tier1', '一 · 核心直驱', 'Carbon 规划 + Neon 总管'], ['tier2', '二 · 双强共审', '加入 Astra / Fable'],
+    ['tier1', '一 · 核心直驱', 'Carbon 规划 + Astra 编码'], ['tier2', '二 · 双强共审', '加入 Fable / Astra'],
     ['tier3', '三 · 三方全审', '加入 Astra + Fable'],
     ...(library.length ? [['custom', '我的自定义工作流', library.length + ' 个工作流'] as [Tier, string, string]] : []),
   ];
@@ -45,7 +45,7 @@ export function WorkflowSwitchMenu({ graph, library, channel, onSelect, onSetCha
   const activeTier = containsActive(tier1) ? 'tier1'
     : activePartnerIsFable || containsActive(tier2.astra) ? 'tier2'
     : containsActive(tier3) ? 'tier3' : containsActive(library) ? 'custom' : undefined;
-  const [partner, setPartner] = useState<'astra' | 'fable'>('astra');
+  const [partner, setPartner] = useState<'astra' | 'fable'>('fable');
   const [flyStyle, setFlyStyle] = useState<CSSProperties>({});
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const flyout = useRef<HTMLDivElement>(null);
@@ -102,7 +102,7 @@ export function WorkflowSwitchMenu({ graph, library, channel, onSelect, onSetCha
     <button type="button" ref={trigger} aria-expanded={open} aria-controls={open ? id : undefined}
       data-composer-workflow-trigger title={'节点工作流 · ' + graph.name}
       className="inline-flex min-w-0 max-w-[245px] items-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-violet-200 hover:bg-violet-400/10"
-      onClick={() => { locate(); setTier(undefined); setPartner(activePartnerIsFable ? 'fable' : 'astra'); setOpen(!open); }}>
+      onClick={() => { locate(); setTier(undefined); setPartner(containsActive(tier2.astra) ? 'astra' : 'fable'); setOpen(!open); }}>
       <GitFork size={13} className="shrink-0" />
       <span className="truncate">{automatic ? '智能路由 · ' + route.label : '节点工作流 · ' + graph.name}</span>
       <ChevronDown size={13} className="shrink-0" />
@@ -152,7 +152,7 @@ export function WorkflowSwitchMenu({ graph, library, channel, onSelect, onSetCha
         className="app-no-drag fixed z-50 overflow-auto rounded-xl border border-white/15 bg-[#201f29] p-2 text-xs text-zinc-200 shadow-2xl"
         onMouseEnter={cancelClose} onMouseLeave={deferClose} onFocus={cancelClose}>
         {tier === 'tier2' && <div className="mb-2 flex gap-1 border-b border-white/10 pb-2">
-          {(['astra', 'fable'] as const).map((p) => <button key={p} data-tier2-partner={p} aria-pressed={p === partner}
+          {(['fable', 'astra'] as const).map((p) => <button key={p} data-tier2-partner={p} aria-pressed={p === partner}
             className="rounded-md px-2 py-1 aria-pressed:bg-violet-400/25" onMouseEnter={() => setPartner(p)}
             onFocus={() => setPartner(p)} onClick={() => setPartner(p)}>+ {p === 'astra' ? 'GPT Astra' : 'Claude Fable'}</button>)}
         </div>}

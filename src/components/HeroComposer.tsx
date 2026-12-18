@@ -111,7 +111,7 @@ export const HeroComposer: React.FC<HeroComposerProps> = ({
             交给 Trio，今天想一起做点什么？
           </h1>
           <p className="text-[13px] text-zinc-500 mt-2">
-            Claude · Gemini · GPT 三方方案共审、Neon→Sol 编码指挥与三盲交叉把关
+            {workflow.automatic ? '选好项目，说说想改什么。Trio 会自动安排开发和检查。' : `本次按「${workflow.graph.name}」执行`}
           </p>
         </div>
 

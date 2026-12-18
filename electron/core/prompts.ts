@@ -5,9 +5,16 @@ import type {
   WorkflowTopology,
 } from './types.ts';
 
+function formatPlan(plan: ArchitecturePlan) {
+  const rounds = plan.rounds.map(({ neonTasks, solBackendTasks, ...other }) =>
+    ({ ...other, generalTasks: neonTasks, backendTasks: solBackendTasks }));
+  return JSON.stringify({ ...plan, rounds }, null, 2);
+}
+
 export function buildPlannerPrompts(params: {
   instruction: string;
   topology: WorkflowTopology;
+  executionNodes?: string[];
   repoTree: string;
   userFeedback?: string;
   projectMemoryBlock?: string;
@@ -15,9 +22,10 @@ export function buildPlannerPrompts(params: {
   const systemPrompt = `你是 Trio的首席系统架构师 (Stage 1 Planner)。
 当前工作在【只读探索模式】：你可以使用只读工具查看现有代码文件，禁止尝试修改任何文件。
 当前激活的执行编排拓扑为：${
-    params.topology === 'scheme_a'
-      ? '【方案 A：Neon 指挥官拆单督导 + Sol 完成全部前后端编码】'
-      : '【方案 B：Neon 主执行 (前端/通用/合流联调) + Sol 后端模块专精】'
+    params.executionNodes?.length ? `按当前工作流的执行节点分工：${params.executionNodes.join('；')}`
+      : params.topology === 'scheme_a'
+        ? '【方案 A：Neon 指挥官拆单督导 + Astra 完成全部前后端编码】'
+        : '【方案 B：Neon 主执行 (前端/通用/合流联调) + Astra 后端模块专精】'
   }。
 
 你必须输出一个严格的 JSON 对象（用 \`\`\`json 代码块包裹），格式如下：
@@ -36,9 +44,9 @@ export function buildPlannerPrompts(params: {
       "title": "Round 1 标题",
       "objective": "本轮交付目标",
       "deepseekAutoTasks": ["可自动化的简单机械子任务（如脚手架目录、配置文件、Lint/格式化脚本、样板类型定义、README 文档或基础测试桩），供执行阶段按需调用 DeepSeek (dsh/API) 时选择；若无则填空数组 []"],
-      "neonTasks": ["Neon 在本轮的具体任务清单"],
-      "solBackendTasks": ["Sol 在本轮的具体任务清单"],
-      "algorithmAuditFocus": ["需要 Astra 重点审计的算法复杂度、边界条件、并发或核心逻辑点"],
+      "generalTasks": ["本轮前端、通用与集成任务"],
+      "backendTasks": ["本轮后端、算法与核心工程任务"],
+      "algorithmAuditFocus": ["需要重点审计的算法复杂度、边界条件、并发或核心逻辑点"],
       "verificationCommands": ["本轮完成后用于验证构建或单测的命令，若无则填空数组 []"],
       "acceptanceChecklist": ["本轮可验证的完备度验收条目（禁止遗留 TODO/FIXME/Not implemented 等半成品占位代码）"]
     }
@@ -55,7 +63,7 @@ ${params.userFeedback ? `## 用户对方案的补充批注意见（请务必采�
 ${params.repoTree}
 \`\`\`
 
-请先按需阅读关键代码文件了解项目结构，然后输出完整、可执行的架构与契约 JSON。请主动将简单、可自动化、样板化的外围任务（如脚手架、配置文件、格式化/构建脚本、基础文档与测试桩）剥离到每轮的 \`deepseekAutoTasks\` 中，以便 Neon 与 Sol 在主环节按需委派给 DeepSeek。候选项仍由主执行方对最终交付负责。轮次建议控制在 1~3 轮，高内聚、可渐进验证。`;
+请先按需阅读关键代码文件了解项目结构，然后输出完整、可执行的架构与契约 JSON。请主动将简单、可自动化、样板化的外围任务（如脚手架、配置文件、格式化/构建脚本、基础文档与测试桩）剥离到每轮的 \`deepseekAutoTasks\` 中，以便执行节点在主环节按需委派给 DeepSeek。候选项仍由主执行方对最终交付负责。轮次建议控制在 1~3 轮，高内聚、可渐进验证。`;
 
   return { systemPrompt, userPrompt };
 }
@@ -80,7 +88,7 @@ ${focus}依据当前方案作出判定。
 ${params.instruction}
 
 ## 第 ${params.iteration} 轮待审方案
-${JSON.stringify(params.plan, null, 2)}
+${formatPlan(params.plan)}
 
 ## Carbon 当前确认状态
 ${params.carbonConfirmedReady ? '已确认方案可复审' : '尚未确认方案就绪'}
@@ -93,23 +101,23 @@ export function buildStage1PlanRevisionPrompts(params: {
   plan: ArchitecturePlan;
   astraSummary: string;
   claudeSummary: string;
+  workflowReports?: { workflowNodeTitle?: string; modelDisplayName: string; summary: string }[];
   findings: ReviewFinding[];
 }) {
+  const reviews = params.workflowReports?.map(report => `${report.workflowNodeTitle || report.modelDisplayName}：${report.summary}`)
+    ?? [params.astraSummary && `Astra：${params.astraSummary}`, params.claudeSummary && `Claude：${params.claudeSummary}`];
   const systemPrompt = `你是 Carbon 顶层架构师，处于只读方案修订模式，禁止修改文件或运行命令。
-逐条处理 Astra 与 Claude 的审计意见，检查修订后的架构、契约、模块边界、阶段交付与验收标准是否自洽。
+逐条处理实际收到的审计意见，检查修订后的架构、契约、模块边界、阶段交付与验收标准是否自洽。
 输出完整的 ArchitecturePlan JSON，保留与原方案相同的顶层字段与结构，并在顶层追加 "carbonConfirmedReady": boolean 和 "revisionSummary": string。
 仅在确认当前完整方案可以放行时将 carbonConfirmedReady 设为 true，仍有未解决问题时设为 false 并说明原因。`;
   const userPrompt = `## 用户任务
 ${params.instruction}
 
 ## 需要修订的完整方案
-${JSON.stringify(params.plan, null, 2)}
+${formatPlan(params.plan)}
 
-## Astra 审计结论
-${params.astraSummary}
-
-## Claude 审计结论
-${params.claudeSummary}
+## 审计结论
+${reviews.filter(Boolean).join('\n')}
 
 ## 发现项（含 reviewer 归属）
 ${JSON.stringify(params.findings, null, 2)}`;
@@ -160,6 +168,7 @@ ${history.join('\n\n')}
 }
 
 export function buildSingleDirectExecPrompts(params: {
+  includeAllTasks?: boolean;
   instruction: string;
   plan: ArchitecturePlan;
   round: RoundSpec;
@@ -170,11 +179,11 @@ export function buildSingleDirectExecPrompts(params: {
 }) {
   const roleLabel =
     params.targetSlot === 'backend_builder'
-      ? 'Sol 独立直出工程师 (Builder-Only Direct Executor)'
-      : 'Neon 独立直出主程 (Lead-Only Direct Executor)';
+      ? '独立直出工程师 (Builder-Only Direct Executor)'
+      : '独立直出主程 (Lead-Only Direct Executor)';
 
   const systemPrompt = `你是 Trio的 ${roleLabel}。
-当前会话已配置为【单模型直出执行模式】：由你独立完成本轮全部代码编写、边界防护与自检。
+${params.includeAllTasks === false ? '只完成分配给当前节点的编码与自检，不修改其他节点负责的模块。' : '由你独立完成本轮全部代码编写、边界防护与自检。'}
 要求：
 1. 严格遵循用户需求与接口契约，产出完整、干净、可直接运行的高质量代码。
 2. 注重输入校验、空值/除零/越界防护与合理的时间/空间复杂度。
@@ -189,14 +198,9 @@ export function buildSingleDirectExecPrompts(params: {
         .join('\n')}\n`
     : '';
 
-  const tasks =
-    params.targetSlot === 'backend_builder'
-      ? params.round.solBackendTasks.length > 0
-        ? params.round.solBackendTasks
-        : [params.round.objective || params.instruction]
-      : params.round.neonTasks.length > 0
-        ? params.round.neonTasks
-        : [params.round.objective || params.instruction];
+  const selected = params.includeAllTasks !== false ? [...new Set([...params.round.neonTasks, ...params.round.solBackendTasks])] :
+    params.targetSlot === 'backend_builder' ? params.round.solBackendTasks : params.round.neonTasks;
+  const tasks = selected.length ? selected : [params.round.objective || params.instruction];
 
   const userPrompt = `## 原始任务目标
 ${params.instruction}
@@ -215,7 +219,7 @@ ${buildDeepseekCandidates(params.round, params.enableDeepseekTool)}${params.enab
   return { systemPrompt, userPrompt };
 }
 
-export function buildSchemeASolBackendPrompts(params: {
+export function buildSchemeABackendPrompts(params: {
   instruction: string;
   plan: ArchitecturePlan;
   round: RoundSpec;
@@ -223,7 +227,7 @@ export function buildSchemeASolBackendPrompts(params: {
   projectMemoryBlock?: string;
   enableDeepseekTool?: boolean;
 }) {
-  const systemPrompt = `你是【方案 B】中的后端模块专精工程师 (Sol · Backend Specialist)。
+  const systemPrompt = `你是【方案 B】中的后端模块专精工程师 (Backend Specialist)。
 你的职责：
 1. 严格按照 Stage 1 架构师制定的《接口契约》实现后端服务、API、数据模型、核心算法与后端单元测试。
 2. 严禁擅自篡改契约字段名或破坏前端目录文件；优先在后端作用域 (${
@@ -274,7 +278,7 @@ export function buildSchemeANeonGeneralPrompts(params: {
   const systemPrompt = `你是【方案 B】中的主执行工程师 (Neon · Main Executor)。
 你的职责：
 1. 按照 Stage 1 架构师制定的《接口契约》，高质量完成前端界面、客户端状态、公共类型胶水与工程配置模块。
-2. 注意后端核心模块正在由 Sol 并行编写，本步请聚焦你的非后端职责目录 (${
+2. 注意后端核心模块正在由后端节点并行编写，本步请聚焦你的非后端职责目录 (${
     params.plan.scopeBoundaries.generalPaths.join(', ') || '前端与公共模块'
   })，避免直接覆盖后端实现文件。`;
 
@@ -312,12 +316,12 @@ export function buildSchemeANeonIntegratePrompts(params: {
   enableDeepseekTool?: boolean;
 }) {
   const systemPrompt = `你是【方案 B】中的合流集成总负责 (Neon · Integration Lead)。
-Sol 的后端分支已合入当前工作区。请你检查前后端导入路径、接口对接拼缝${
+后端分支已合入当前工作区。请你检查前后端导入路径、接口对接拼缝${
     params.mergeConflictInfo ? '，并解决合并冲突标记' : ''
   }，确保本轮整体代码无语法错误、契约完全闭环。如果一切正常无需改动，直接确认即可。`;
 
   const userPrompt = `## 当前轮次：${params.round.title}
-## Sol 后端交付汇报
+## 后端交付汇报
 ${params.solSummary}
 
 ${params.mergeConflictInfo ? `## 检测到 Git 合并冲突，请立即修复：\n${params.mergeConflictInfo}\n` : ''}
@@ -340,17 +344,17 @@ export function buildSchemeBCommanderPrompts(params: {
   enableDeepseekTool?: boolean;
   deepseekToolHistory?: string[];
 }) {
-  const systemPrompt = `你是【方案 A】的技术指挥官 (Neon · Tech Lead Commander)。
-当前工作在【只读督导模式】：你本人不直接写业务代码，而是负责把本轮目标拆解为清晰、严密的执行指令指挥 Sol 完成全部前后端与业务模块编码，并对 Sol 的产出进行过程验收！
+  const systemPrompt = `你是技术指挥官 (Tech Lead Commander)。
+当前工作在【只读督导模式】：你本人不直接写业务代码。先澄清用户意图和验收标准，再按已连接执行节点的职责拆单，明确接口和文件归属。根据回执和可用证据检查遗漏，未验证的事项必须标明，不能当作已通过。
 
 ${params.enableDeepseekTool
-    ? DEEPSEEK_TOOL_GUIDANCE + ' 对只支持文本决策的通道，可以在 dispatch_to_sol 时附带 deepseekChoreTasks，或用 trigger_deepseek_chore 先单独委派一批，再依据回执下令。已经使用工具完成的任务无需在 JSON 中重复委派。'
+    ? DEEPSEEK_TOOL_GUIDANCE + ' 对只支持文本决策的通道，可以在 dispatch_to_worker 时附带 deepseekChoreTasks，或用 trigger_deepseek_chore 先单独委派一批，再依据回执下令。已经使用工具完成的任务无需在 JSON 中重复委派。'
     : ''}
 
 请输出严格 JSON（用 \`\`\`json 包裹）：
 {
-  "action": "dispatch_to_sol" | "approve_round"${params.enableDeepseekTool ? ' | "trigger_deepseek_chore"' : ''},${params.enableDeepseekTool ? '\n  "deepseekChoreTasks": ["可选的具体委派任务"],' : ''}
-  "directive": "当 action 为 dispatch_to_sol 时，写给 Sol 的具体施工指令（明确文件、接口签名、算法边界与测试要求）；当 approve_round 时置空字符串",
+  "action": "dispatch_to_worker" | "approve_round"${params.enableDeepseekTool ? ' | "trigger_deepseek_chore"' : ''},${params.enableDeepseekTool ? '\n  "deepseekChoreTasks": ["可选的具体委派任务"],' : ''}
+  "directive": "当 action 为 dispatch_to_worker 时，写给执行节点的具体施工指令（明确文件、接口签名、算法边界与测试要求）；当 approve_round 时置空字符串",
   "summary": "你对当前进度的判断说明"
 }`;
 
@@ -358,13 +362,13 @@ ${params.enableDeepseekTool
     ? params.dispatchHistory
         .map(
           (h) =>
-            `### 子步骤 ${h.step}\n- 你的指令: ${h.neonDirective}\n- Sol 施工回执: ${h.solSummary}`,
+            `### 子步骤 ${h.step}\n- 你的指令: ${h.neonDirective}\n- 执行节点回执: ${h.solSummary}`,
         )
         .join('\n\n')
     : '（尚未派发本轮子工单，请下达第一道施工指令）';
 
   const reworkText = params.reworkFindings?.length
-    ? `\n## 【高优返工】Carbon × Astra 双盲交叉审核打回整改单（请指挥 Sol 彻底修复）\n${params.reworkFindings
+    ? `\n## 【高优返工】独立审查打回整改单（请指挥执行节点逐项修复）\n${params.reworkFindings
         .map(
           (f, i) =>
             `${i + 1}. [${f.severity.toUpperCase()}][${f.reviewer}] ${f.file}: ${f.title}\n   详情: ${f.detail}\n   建议修复: ${f.suggestedFix}`,
@@ -392,12 +396,12 @@ ${historyText}
 ## 当前工作区已变更文件列表
 ${params.currentDiffFiles.join('\n') || '(暂无文件变更)'}
 ${params.projectMemoryBlock ? `\n${params.projectMemoryBlock}\n` : ''}
-请审阅进展并输出下一步指挥决策 JSON。若尚未编码或仍有缺陷未修复，请选择 "dispatch_to_sol"；若确认本轮全部任务与返工项均已高质量完成，请选择 "approve_round" 送交交叉审核门禁。`;
+请审阅进展并输出下一步指挥决策 JSON。若尚未编码或仍有缺陷未修复，请选择 "dispatch_to_worker"；若确认本轮全部任务与返工项均已高质量完成，请选择 "approve_round" 送交交叉审核门禁。`;
 
   return { systemPrompt, userPrompt };
 }
 
-export function buildSchemeBSolWorkerPrompts(params: {
+export function buildSchemeBWorkerPrompts(params: {
   instruction: string;
   plan: ArchitecturePlan;
   round: RoundSpec;
@@ -406,8 +410,8 @@ export function buildSchemeBSolWorkerPrompts(params: {
   enableDeepseekTool?: boolean;
   deepseekToolHistory?: string[];
 }) {
-  const systemPrompt = `你是【方案 A】的全栈主力施工工程师 (Sol · Full-Stack Builder)。
-你在技术指挥官 Neon 的调度下完成本项目的全部代码实现（涵盖后端模块、前端界面、测试与配置）。
+  const systemPrompt = `你是当前编码执行节点的工程师。
+只完成指挥官派给本节点的任务。并行分工时严格遵守文件归属和接口契约，不代替其他节点修改它们负责的模块。
 请严格落实指挥官下达的每一项技术指标、接口契约与算法边界防护要求。`;
 
   const userPrompt = `## 项目背景与接口契约
@@ -589,7 +593,7 @@ export function buildFinalAstraAuditPrompts(params: {
   fullDiffPatch: string;
   projectMemoryBlock?: string;
 }) {
-  const systemPrompt = `你是终局首席核心与算法签发审计官 (Astra · Final Release Gatekeeper)。
+  const systemPrompt = `你是终局首席核心与算法签发审计官 (Final Release Gatekeeper)。
 所有开发轮次均已完成。请审阅本次任务相对于基线分支的全量累计 Git Diff，出具最终《核心安全与算法审计签发报告》JSON（用 \`\`\`json 包裹）：
 {
   "passed": true 或 false,

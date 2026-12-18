@@ -1,4 +1,5 @@
 import type { AutomationSwitches, ChannelMode, RoleBinding, RoleSlotId, SessionStageConfig, WorkflowTopology } from './types.ts';
+import { normalizeModelBinding } from './modelAliases.ts';
 
 export const WORKFLOW_PORTS = {
   task: { label: '任务', color: '#10b981' },
@@ -81,7 +82,7 @@ const define = (
 
 export const WORKFLOW_NODES = {
   custom_agent: define('自定义智能体节点', '自定义', 'directive', [task, plan, tools], [directive, plan, task],
-    { ...model('terra'), executionRole: 'advisor' }),
+    { ...model('astra'), executionRole: 'advisor' }),
   task_input: define('任务起点', '任务', 'task', [], [task], {}),
   planner: define('架构规划节点', '规划', 'plan', [task, tools], [plan], model('carbon')),
   plan_consensus_gate: define('方案共审门禁', '规划', 'plan', [plan, verdicts], [plan],
@@ -89,7 +90,7 @@ export const WORKFLOW_NODES = {
   commander: define('指挥官节点 · Tech Lead', '执行', 'directive', [task, plan, tools], [directive, workspace],
     { ...model('neon'), maxSteps: 4 }),
   coder: define('编码执行节点 · Builder', '执行', 'workspace', [task, plan, directive, tools], [workspace],
-    { ...model('sol'), allowedWritePrefixes: [], isolatedWorktree: false }),
+    { ...model('astra'), allowedWritePrefixes: [], isolatedWorktree: false }),
   tool_agent: define('按需工具节点', '执行', 'tool_bus', [], [port('tool_bus')],
     { ...model('deepseek'), toolName: 'delegate_deepseek_chore' }),
   shell_verify: define('终端校验节点', '校验与审计', 'verify_log', [workspace], [workspace, log],
@@ -181,7 +182,7 @@ const LOOP_FIELDS = new Set(['maxLoops', 'maxSteps', 'maxReworkLoops']);
 export function makeWorkflowNode(kind: WorkflowNodeKind, id: string, x = 0, y = 0, title?: string,
   config?: WorkflowNodeConfig): WorkflowNode {
   return { id, kind, title: title || WORKFLOW_NODES[kind].label, x, y, bypassed: false, collapsed: false,
-    config: { ...structuredClone(WORKFLOW_NODES[kind].config), ...config } };
+    config: normalizeModelBinding({ ...structuredClone(WORKFLOW_NODES[kind].config), ...config }) };
 }
 
 export function portCompatible(output: WorkflowSocket, input: WorkflowSocket): boolean {
@@ -266,6 +267,10 @@ export function normalizeWorkflowNode(value: unknown): WorkflowNode {
     if (key === 'customPrompt' || /thinking/i.test(key)) config[key] = safeString(value, key === 'customPrompt' ? 16_000 : 96);
     if (key === 'toolName' && /^[a-zA-Z_][\w-]{0,63}$/.test(value)) config[key] = value;
   }
+  node.config = normalizeModelBinding(node.config);
+  if (kind === 'coder' && node.config.modelSpecId === 'astra' && ['Sol 编码执行', 'Sol 后端与服务模块'].includes(node.title)) {
+    node.title = node.title.replace(/^Sol /, 'Astra ');
+  }
   return node;
 }
 
@@ -289,6 +294,10 @@ export function normalizeWorkflowGraph(value: unknown): WorkflowGraph {
       target: entry.target as string, targetPort: entry.targetPort as string };
   });
   const graph = { id, name, description: safeString(raw.description, 2000), nodes, edges };
+  if (/^(?:tier[123](?:_astra|_fable)?_[123]|trio_full_rigor)$/.test(id) && nodes.some(node => node.id === 'sol' && node.config.modelSpecId === 'astra')) {
+    graph.name = graph.name.replace(/( · [23] Neon (?:指挥|分派) )Sol(?= \+ Opus$|$)/, '$1Astra');
+    graph.description = graph.description?.replace(/^(Carbon 规划，Neon (?:指挥|分派) )Sol(?=，| \+ Opus，)/, '$1Astra');
+  }
   validateWorkflowGraph(graph);
   return graph;
 }
@@ -523,12 +532,13 @@ function tierTemplate(tier: 1 | 2 | 3, branch: number, partner?: Partner): Workf
   const id = tier === 3 && branch === 2 ? 'trio_full_rigor' : ['tier' + tier, partner, branch].filter(Boolean).join('_');
   const partners: Partner[] = tier === 3 ? ['astra', 'fable'] : partner ? [partner] : [];
   const group = ['一 · 核心直驱', '二 · 双强共审', '三 · 三方全审'][tier - 1];
-  const mode = ['Neon 直接完成工作', 'Neon 指挥 Sol', 'Neon 分派 Sol + Opus'][branch - 1];
+  const mode = ['Astra 直接编码', 'Neon 指挥 Astra', 'Neon 分派 Astra + Opus'][branch - 1];
+  const finalAuditor = tier === 3 ? 'fable' : partner ?? 'astra';
   const nodes = [n('task', 'task_input', '任务起点'), n('planner', 'planner', 'Carbon 顶层规划'),
     n('tools', 'tool_agent', 'DeepSeek 按需工具'), n('verify', 'shell_verify', '终端自动校验'),
     n('arch', 'reviewer', 'Carbon 架构验收审'), n('code-gate', 'code_consensus_gate', '代码会审与返工门禁'),
     n('delivery', 'delivery_output', '终局签发与交付', { enableFinalAudit: tier > 1,
-      finalAuditorModelSpecId: partner ?? 'astra', finalAuditorThinking: partner === 'fable' ? 'high' : 'max' })];
+      finalAuditorModelSpecId: finalAuditor, finalAuditorThinking: finalAuditor === 'fable' ? 'high' : 'max' })];
   const links: TemplateLink[] = [['task', 'task', 'planner'], ['verify', 'workspace', 'code-gate'],
     ['verify', 'verify_log', 'code-gate'], ['code-gate', 'workspace', 'delivery']];
   const context = partners.length ? 'plan-gate' : 'planner';
@@ -549,14 +559,13 @@ function tierTemplate(tier: 1 | 2 | 3, branch: number, partner?: Partner): Workf
   }
   if (branch !== 1) {
     nodes.push(n('commander', 'commander', branch === 2 ? 'Neon 大内总管（拆单指挥）' : 'Neon 大内总管（前后端分派）',
-      branch === 3 ? { customPrompt: '按前后端职责，通过 JSON directives 对象分别为 "sol" 后端和 "opus" 前端独立派单，约定接口与文件所有权。' } : {}));
+      branch === 3 ? { customPrompt: '按前后端职责，通过 JSON directives 对象分别为 "astra" 后端和 "opus" 前端独立派单，约定接口与文件所有权。' } : {}));
     links.push([context, 'plan', 'commander'], ['tools', 'tool_bus', 'commander', 'tools']);
   }
-  const workers = branch === 1 ? [n('neon', 'coder', 'Neon 大内总管（直接完成工作）', { modelSpecId: 'neon' })]
-    : branch === 2 ? [n('sol', 'coder', 'Sol 编码执行')]
-    : [n('sol', 'coder', 'Sol 后端与服务模块', { isolatedWorktree: true, customPrompt: '负责后端与服务模块，遵循项目已有目录和协定接口。' }),
+  const workers = branch !== 3 ? [n(branch === 1 ? 'coder' : 'astra', 'coder', 'Astra 编码执行')]
+    : [n('astra', 'coder', 'Astra 后端与服务模块', { isolatedWorktree: true, customPrompt: '负责后端、数据与核心算法，遵循协定接口，覆盖边界与异常。' }),
       n('opus', 'coder', 'Opus 前端与交互模块', { isolatedWorktree: true, modelSpecId: 'claude-opus-5-5',
-        customPrompt: '负责前端与交互模块，遵循项目已有目录和协定接口。' })];
+        customPrompt: '负责前端与交互模块，遵循协定接口，检查视觉层级、桌面与手机布局、错误恢复。' })];
   nodes.push(...workers);
   for (const worker of workers) {
     links.push([context, 'plan', worker.id], ['tools', 'tool_bus', worker.id, 'tools'], [worker.id, 'workspace', 'verify']);
@@ -610,17 +619,17 @@ export function buildGraphFromLegacyConfig(stage: SessionStageConfig, topology: 
     const leadOnly = stage.executionStyle === 'lead_only';
     if (collaborative && topology === 'scheme_a') {
       nodes.push(n('commander', 'commander', '指挥官节点', config('executor_lead')));
-      links.push([context, contextPort, 'commander'], ['commander', 'directive', 'sol']);
+      links.push([context, contextPort, 'commander'], ['commander', 'directive', 'astra']);
     }
     if (leadOnly || (collaborative && topology === 'scheme_b')) {
       workers.push('neon');
-      nodes.push(n('neon', 'coder', '通用编码', config('executor_lead')));
+      nodes.push(n('neon', 'coder', '通用编码', { modelSpecId: 'neon', ...config('executor_lead') }));
       links.push([context, contextPort, 'neon']);
     }
     if (!leadOnly) {
-      workers.push('sol');
-      nodes.push(n('sol', 'coder', '沙箱编码', config('backend_builder')));
-      links.push([context, contextPort, 'sol']);
+      workers.push('astra');
+      nodes.push(n('astra', 'coder', '沙箱编码', config('backend_builder')));
+      links.push([context, contextPort, 'astra']);
     }
     if (switches?.enableDeepseekAutoChore !== false) {
       nodes.push(n('tools', 'tool_agent', '按需工具', config('auto_chore')));

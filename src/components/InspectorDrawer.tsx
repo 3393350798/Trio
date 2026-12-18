@@ -666,13 +666,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 <div className="rounded-xl bg-[#141418] border border-white/[0.07] p-3.5 space-y-2 text-[11.5px]">
                   <div className="font-medium text-zinc-400">作用域边界与安全红线</div>
                   <div className="text-zinc-300">
-                    <span className="text-zinc-500">Sol 后端路径：</span>
+                    <span className="text-zinc-500">后端节点路径：</span>
                     <span className="font-mono-code">
                       {run.plan.scopeBoundaries.backendPaths.join(', ') || '(全仓)'}
                     </span>
                   </div>
                   <div className="text-zinc-300">
-                    <span className="text-zinc-500">Neon 通用路径：</span>
+                    <span className="text-zinc-500">前端与通用路径：</span>
                     <span className="font-mono-code">
                       {run.plan.scopeBoundaries.generalPaths.join(', ') || '(全仓)'}
                     </span>
@@ -722,7 +722,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
                         <div className="pt-1.5 border-t border-white/[0.05]">
                           <div className="text-[10.5px] text-zinc-500 mb-1">
-                            Neon {run.topology === 'scheme_a' ? 'Tech Lead 指挥' : '主执行'}
+                            前端、通用与集成任务
                           </div>
                           <ul className="list-disc pl-4 space-y-0.5 text-zinc-300">
                             {r.neonTasks.map((t, i) => (
@@ -733,7 +733,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
                         <div className="pt-1.5 border-t border-white/[0.05]">
                           <div className="text-[10.5px] text-zinc-500 mb-1">
-                            Sol {run.topology === 'scheme_a' ? '全量施工' : '后端模块'}
+                            后端、算法与核心任务
                           </div>
                           <ul className="list-disc pl-4 space-y-0.5 text-zinc-300">
                             {r.solBackendTasks.map((t, i) => (
@@ -744,7 +744,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
                         {rec?.commanderDispatches && rec.commanderDispatches.length > 0 && (
                           <div className="pt-1.5 border-t border-white/[0.05] space-y-1">
-                            <div className="text-[10.5px] text-zinc-500">Neon 指挥工单</div>
+                            <div className="text-[10.5px] text-zinc-500">指挥节点工单</div>
                             {rec.commanderDispatches.map((d) => (
                               <div
                                 key={d.step}
@@ -753,7 +753,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                                 <div className="text-zinc-200">
                                   #{d.step} {d.neonDirective}
                                 </div>
-                                <div className="text-zinc-500">Sol: {d.solSummary}</div>
+                                <div className="text-zinc-500">执行回执: {d.solSummary}</div>
                               </div>
                             ))}
                           </div>

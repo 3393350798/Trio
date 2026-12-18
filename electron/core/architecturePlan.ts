@@ -2,7 +2,9 @@ import { extractJsonObject } from './jsonExtract.ts';
 import type { ArchitecturePlan } from './types.ts';
 
 export function normalizeArchitecturePlan(rawText: string, instruction: string): ArchitecturePlan {
-  const parsed = extractJsonObject<Partial<ArchitecturePlan>>(rawText, {});
+  type InputRound = Partial<ArchitecturePlan['rounds'][number]> & { generalTasks?: string[]; backendTasks?: string[] };
+  type Plan = Omit<Partial<ArchitecturePlan>, 'rounds'> & { rounds?: InputRound[] };
+  const parsed = extractJsonObject<Plan>(rawText, {});
   const rounds =
     Array.isArray(parsed.rounds) && parsed.rounds.length > 0
       ? parsed.rounds.map((r, i) => ({
@@ -10,8 +12,8 @@ export function normalizeArchitecturePlan(rawText: string, instruction: string):
           title: r.title || `Round ${i + 1} · 核心功能实现`,
           objective: r.objective || instruction,
           deepseekAutoTasks: Array.isArray(r.deepseekAutoTasks) ? r.deepseekAutoTasks : [],
-          neonTasks: Array.isArray(r.neonTasks) ? r.neonTasks : [instruction],
-          solBackendTasks: Array.isArray(r.solBackendTasks) ? r.solBackendTasks : [instruction],
+          neonTasks: Array.isArray(r.generalTasks) ? r.generalTasks : Array.isArray(r.neonTasks) ? r.neonTasks : [instruction],
+          solBackendTasks: Array.isArray(r.backendTasks) ? r.backendTasks : Array.isArray(r.solBackendTasks) ? r.solBackendTasks : [instruction],
           algorithmAuditFocus: Array.isArray(r.algorithmAuditFocus)
             ? r.algorithmAuditFocus
             : ['核心逻辑正确性、时间与空间复杂度、极端空值与越界防护'],
@@ -23,11 +25,11 @@ export function normalizeArchitecturePlan(rawText: string, instruction: string):
       : [
           {
             roundIndex: 1,
-            title: 'Round 1 · 全链路模块实现与联调',
+            title: 'Round 1 · 按用户要求执行',
             objective: instruction,
             deepseekAutoTasks: [],
-            neonTasks: [`完成前端与通用胶水模块：${instruction}`],
-            solBackendTasks: [`完成后端服务与核心模块：${instruction}`],
+            neonTasks: [instruction],
+            solBackendTasks: [instruction],
             algorithmAuditFocus: ['时间/空间复杂度、异常空输入边界、并发状态一致性'],
             verificationCommands: [],
             acceptanceChecklist: ['所有变更文件无未实现占位存根且符合接口契约'],

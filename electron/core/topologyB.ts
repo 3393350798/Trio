@@ -3,7 +3,7 @@ import type { HubDatabase } from './db.ts';
 import { invokeRoleAgent, type RoleUsageObserver } from './drivers/index.ts';
 import type { GitWorktreeManager } from './gitWorktree.ts';
 import { extractJsonObject } from './jsonExtract.ts';
-import { buildSchemeBCommanderPrompts, buildSchemeBSolWorkerPrompts } from './prompts.ts';
+import { buildSchemeBCommanderPrompts, buildSchemeBWorkerPrompts } from './prompts.ts';
 import type {
   ImageAttachment,
   ReviewFinding,
@@ -61,7 +61,7 @@ export async function executeTopologyBRound(params: {
   }> = [];
 
   const deepseekToolHistory = roundRecord.autoChoreSummary ? [roundRecord.autoChoreSummary] : [];
-  let solSessionId: string | undefined;
+  let workerSessionId: string | undefined;
   const delegate = params.invokeDeepseekTool;
   const invokeDeepseekTool: DeepseekToolDelegateFn | undefined = delegate && (async (args) => {
     const summary = await delegate(args);
@@ -114,12 +114,12 @@ export async function executeTopologyBRound(params: {
     });
 
     const decision = extractJsonObject<{
-      action?: 'dispatch_to_sol' | 'trigger_deepseek_chore' | 'approve_round';
+      action?: 'dispatch_to_worker' | 'trigger_deepseek_chore' | 'approve_round';
       deepseekChoreTasks?: string[];
       directive?: string;
       summary?: string;
     }>(cmdRes.finalText, {
-      action: step === 1 ? 'dispatch_to_sol' : 'approve_round',
+      action: step === 1 ? 'dispatch_to_worker' : 'approve_round',
       directive: cmdRes.finalText,
       summary: '指挥官指令',
     });
@@ -159,7 +159,7 @@ export async function executeTopologyBRound(params: {
       directiveText,
     );
 
-    const workerPrompts = buildSchemeBSolWorkerPrompts({
+    const workerPrompts = buildSchemeBWorkerPrompts({
       instruction: run.instruction,
       plan,
       round,
@@ -169,18 +169,18 @@ export async function executeTopologyBRound(params: {
       deepseekToolHistory,
     });
 
-    const solRes = await invokeRoleAgent({
+    const workerRes = await invokeRoleAgent({
       db,
       agyBridgeScriptPath,
       slotId: 'backend_builder',
       binding: workerBinding,
-      purposeTag: 'scheme_b_sol_worker',
+      purposeTag: 'scheme_b_worker',
       cwd: run.worktreePath,
       systemPrompt: workerPrompts.systemPrompt,
       userPrompt: workerPrompts.userPrompt,
       writable: true,
       allowShellCommands: true,
-      resumeSessionId: solSessionId,
+      resumeSessionId: workerSessionId,
       attachments: params.attachments,
       invokeDeepseekTool,
       enableAutoFailover: run.switches.enableAutoFailover !== false,
@@ -196,12 +196,12 @@ export async function executeTopologyBRound(params: {
         params.emitLog('backend_builder', 'tool_call', `${workerSpec.displayName} 施工操作: ${n}`, d),
     });
 
-    solSessionId = solRes.sessionId || solSessionId;
+    workerSessionId = workerRes.sessionId || workerSessionId;
 
     localHistory.push({
       step,
       neonDirective: directiveText,
-      solSummary: solRes.finalText,
+      solSummary: workerRes.finalText,
       approvedByCommander: step === MAX_COMMANDER_STEPS,
     });
     roundRecord.commanderDispatches = [
