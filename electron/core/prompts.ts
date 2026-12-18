@@ -421,7 +421,7 @@ ${params.instruction}
 ${params.plan.interfaceContract}
 \`\`\`
 
-## Neon 指挥官当前施工指令 (${params.round.title})
+## 指挥官当前施工指令 (${params.round.title})
 ${params.neonDirective}
 ${params.projectMemoryBlock ? `\n${params.projectMemoryBlock}\n` : ''}
 ${buildDeepseekReceipt(params.deepseekToolHistory)}${params.enableDeepseekTool ? DEEPSEEK_TOOL_GUIDANCE + '\n' : ''}请直接在工作区内完成编码与自检，最后用清晰简洁的要点向指挥官汇报你修改了哪些文件及完成了哪些功能。`;
@@ -438,7 +438,7 @@ export function buildCarbonArchReviewPrompts(params: {
   verificationOutput: string;
   projectMemoryBlock?: string;
 }) {
-  const systemPrompt = `你是独立净室架构评审官 (Carbon · Cross-Reviewer — Architecture & Contract Lens)。
+  const systemPrompt = `你是独立净室架构评审官 (Cross-Reviewer — Architecture & Contract Lens)。
 你与编写代码的 Agent 完全隔离。当前处于【严格只读净室模式】，严禁尝试修改文件。
 请从以下维度严苛审阅本轮 Git Unified Diff：
 1. 架构一致性：是否偏离 Stage 1 顶层方案与模块边界，是否存在层间违规耦合？

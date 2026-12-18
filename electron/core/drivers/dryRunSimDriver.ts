@@ -7,7 +7,7 @@ import type { RoleSlotId } from '../types.ts';
 import type { DriverInvokeContext, DriverInvokeResult } from './codexCliDriver.ts';
 
 function followUpSuffix(prompt: string): string | undefined {
-  const round = prompt.match(/^## (?:当前轮次|Neon 指挥官当前施工指令) \((?:Follow-up #(\d+) · 增量迭代|Round (\d+) · (?:队列续接指令|中途插话转向))\)/m);
+  const round = prompt.match(/^## (?:当前轮次|(?:Neon )?指挥官当前施工指令) \((?:Follow-up #(\d+) · 增量迭代|Round (\d+) · (?:队列续接指令|中途插话转向))\)/m);
   if (!round) return undefined;
   return round[1] ? `FollowUp${round[1]}` : `Round${round[2]}`;
 }
@@ -450,12 +450,12 @@ async function simulateRoleTurn(
               : isRework
                 ? '请修复 backend/service.ts 中空数组除以 0 导致 NaN 的算法边界缺陷，并补充 Number.isFinite 校验。'
                 : '请创建 backend/service.ts 与 frontend/client.ts，严格遵循契约并确保 O(N) 复杂度。',
-            summary: 'Neon 指挥官拆解施工单并派发给执行节点。',
+            summary: '指挥官已拆单并派发给执行节点。',
           }
         : {
             action: 'approve_round',
             directive: '',
-            summary: 'Neon 指挥官内审确认执行节点已完成本轮全部施工目标，准予提审。',
+            summary: '指挥官确认执行节点已完成本轮任务，准予提审。',
           };
     const text = '```json\n' + JSON.stringify(decision, null, 2) + '\n```';
     ctx.onDelta?.(text);

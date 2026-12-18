@@ -126,7 +126,7 @@ const UnifiedDiffViewer: React.FC<{ patch: string; filterFile: string | null }> 
   );
 };
 
-const FindingRow: React.FC<{ f: ReviewFinding; repoPath?: string }> = ({ f, repoPath }) => {
+const FindingRow: React.FC<{ f: ReviewFinding; repoPath?: string; modelName: string }> = ({ f, repoPath, modelName }) => {
   const [promoted, setPromoted] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const sev = SEVERITY_META[f.severity] || SEVERITY_META.minor;
@@ -155,7 +155,7 @@ const FindingRow: React.FC<{ f: ReviewFinding; repoPath?: string }> = ({ f, repo
             {sev.label}
           </span>
           {reviewer && (
-            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${reviewer.color}`}>{reviewer.name}</span>
+            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${reviewer.color}`}>{modelName || reviewer.name}</span>
           )}
           <span className="text-[10.5px] text-zinc-500">
             {CATEGORY_LABEL[f.category] || f.category}
@@ -626,7 +626,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         </p>
                       )}
                       {report.findings.map((finding) => (
-                        <FindingRow key={finding.id} f={finding} repoPath={run?.repoPath} />
+                        <FindingRow key={finding.id} f={finding} repoPath={run?.repoPath} modelName={report.modelDisplayName} />
                       ))}
                     </div>
                   );

@@ -18,7 +18,7 @@ function scenario(base: WorkflowGraph, id: string, name: string, description: st
     if (node.kind === 'planner' || node.kind === 'coder') {
       node.config.customPrompt = [node.config.customPrompt, brief].filter(Boolean).join('\n');
     }
-    if (node.kind === 'reviewer') node.config.customPrompt = checks;
+    if (node.kind === 'reviewer') node.config.customPrompt = [node.config.customPrompt, checks].filter(Boolean).join('\n');
     if (node.kind === 'delivery_output') node.config.requireVerification = true;
   }
   return graph;

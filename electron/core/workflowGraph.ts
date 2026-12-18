@@ -88,7 +88,7 @@ export const WORKFLOW_NODES = {
   plan_consensus_gate: define('方案共审门禁', '规划', 'plan', [plan, verdicts], [plan],
     { maxLoops: 3, strictMajorBlock: true, requireHumanApproval: true }),
   commander: define('指挥官节点 · Tech Lead', '执行', 'directive', [task, plan, tools], [directive, workspace],
-    { ...model('neon'), maxSteps: 4 }),
+    { ...model('carbon'), maxSteps: 4 }),
   coder: define('编码执行节点 · Builder', '执行', 'workspace', [task, plan, directive, tools], [workspace],
     { ...model('astra'), allowedWritePrefixes: [], isolatedWorktree: false }),
   tool_agent: define('按需工具节点', '执行', 'tool_bus', [], [port('tool_bus')],
@@ -532,11 +532,14 @@ function tierTemplate(tier: 1 | 2 | 3, branch: number, partner?: Partner): Workf
   const id = tier === 3 && branch === 2 ? 'trio_full_rigor' : ['tier' + tier, partner, branch].filter(Boolean).join('_');
   const partners: Partner[] = tier === 3 ? ['astra', 'fable'] : partner ? [partner] : [];
   const group = ['一 · 核心直驱', '二 · 双强共审', '三 · 三方全审'][tier - 1];
-  const mode = ['Astra 直接编码', 'Neon 指挥 Astra', 'Neon 分派 Astra + Opus'][branch - 1];
+  const mode = ['Astra 直接编码', 'Carbon 指挥 Astra', 'Carbon 分派 Astra + Opus'][branch - 1];
   const finalAuditor = tier === 3 ? 'fable' : partner ?? 'astra';
   const nodes = [n('task', 'task_input', '任务起点'), n('planner', 'planner', 'Carbon 顶层规划'),
     n('tools', 'tool_agent', 'DeepSeek 按需工具'), n('verify', 'shell_verify', '终端自动校验'),
-    n('arch', 'reviewer', 'Carbon 架构验收审'), n('code-gate', 'code_consensus_gate', '代码会审与返工门禁'),
+    branch === 1 ? n('arch', 'reviewer', 'Carbon 架构验收审')
+      : n('arch', 'reviewer', 'Neon 契约复核', { modelSpecId: 'neon',
+        customPrompt: '独立对照原始需求、接口契约与实际改动，逐项检查遗漏、边界和验证证据；不要把派单说明当成通过依据。' }),
+    n('code-gate', 'code_consensus_gate', '代码会审与返工门禁'),
     n('delivery', 'delivery_output', '终局签发与交付', { enableFinalAudit: tier > 1,
       finalAuditorModelSpecId: finalAuditor, finalAuditorThinking: finalAuditor === 'fable' ? 'high' : 'max' })];
   const links: TemplateLink[] = [['task', 'task', 'planner'], ['verify', 'workspace', 'code-gate'],
@@ -558,8 +561,10 @@ function tierTemplate(tier: 1 | 2 | 3, branch: number, partner?: Partner): Workf
     reviewers.push(codeId);
   }
   if (branch !== 1) {
-    nodes.push(n('commander', 'commander', branch === 2 ? 'Neon 大内总管（拆单指挥）' : 'Neon 大内总管（前后端分派）',
-      branch === 3 ? { customPrompt: '按前后端职责，通过 JSON directives 对象分别为 "astra" 后端和 "opus" 前端独立派单，约定接口与文件所有权。' } : {}));
+    nodes.push(n('commander', 'commander', branch === 2 ? 'Carbon 拆单指挥' : 'Carbon 前后端分派',
+      { customPrompt: branch === 3
+        ? '先检查依赖、遗漏场景和接口边界，通过 JSON directives 对象分别为 "astra" 后端和 "opus" 前端独立派单，明确文件归属与验收条件。'
+        : '先检查跨模块依赖和遗漏场景，按依赖顺序拆分本轮任务，为每一步明确文件范围、完成条件和验证方法。' }));
     links.push([context, 'plan', 'commander'], ['tools', 'tool_bus', 'commander', 'tools']);
   }
   const workers = branch !== 3 ? [n(branch === 1 ? 'coder' : 'astra', 'coder', 'Astra 编码执行')]
@@ -574,7 +579,7 @@ function tierTemplate(tier: 1 | 2 | 3, branch: number, partner?: Partner): Workf
   for (const reviewer of reviewers) links.push([context, 'plan', reviewer], ['verify', 'workspace', reviewer],
     ['verify', 'verify_log', reviewer], [reviewer, 'verdict', 'code-gate', 'verdicts']);
   return template(id, `${group}${partner ? ' + ' + (partner === 'astra' ? 'Astra' : 'Fable') : ''} · ${branch} ${mode}`,
-    'Carbon 规划，' + mode + '，' + reviewers.length + ' 方代码验收。', nodes, links);
+    (branch === 1 ? 'Carbon 规划，' + mode : mode + '，Neon 复核契约') + '，' + reviewers.length + ' 方代码验收。', nodes, links);
 }
 
 const branches = [1, 2, 3];
@@ -618,7 +623,7 @@ export function buildGraphFromLegacyConfig(stage: SessionStageConfig, topology: 
     const collaborative = stage.executionStyle === 'collaborative';
     const leadOnly = stage.executionStyle === 'lead_only';
     if (collaborative && topology === 'scheme_a') {
-      nodes.push(n('commander', 'commander', '指挥官节点', config('executor_lead')));
+      nodes.push(n('commander', 'commander', '指挥官节点', { modelSpecId: 'neon', ...config('executor_lead') }));
       links.push([context, contextPort, 'commander'], ['commander', 'directive', 'astra']);
     }
     if (leadOnly || (collaborative && topology === 'scheme_b')) {

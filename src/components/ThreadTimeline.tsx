@@ -862,7 +862,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
           ) : (
             events.map((evt, idx) => {
               const key = evt.id ?? `${evt.timestamp}-${idx}`;
-              const slotName = evt.slotId ? SLOT_SHORT_LABELS[evt.slotId]?.name : null;
+              const slotName = evt.modelName || (evt.slotId ? SLOT_SHORT_LABELS[evt.slotId]?.name : null);
               const timeStr = new Date(evt.timestamp).toLocaleTimeString('zh-CN', {
                 hour12: false,
                 hour: '2-digit',
@@ -1008,7 +1008,7 @@ export const ThreadTimeline: React.FC<ThreadTimelineProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 shrink-0" />
-                      {slotName && (
+                      {slotName && !evt.modelName && (
                         <span className="text-[11px] font-medium text-zinc-400 shrink-0">
                           {slotName}
                         </span>
