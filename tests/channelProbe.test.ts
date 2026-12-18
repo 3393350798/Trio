@@ -52,6 +52,7 @@ test('each API uses its own draft credentials and protocol, sends one short requ
   }
   assert.equal(received.length, 4);
   assert.equal(received[0].path, '/v1/chat/completions');
+  assert.equal(JSON.parse(received[0].body).model, 'gpt-6.3-astra');
   assert.equal(received[1].path, '/v1/messages');
   assert.match(received[2].path, /^\/v1\/models\/.+:streamGenerateContent$/);
   assert.equal(received[3].path, '/v1/chat/completions');

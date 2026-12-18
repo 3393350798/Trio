@@ -98,11 +98,11 @@ test('truncated replies, empty text and malformed verdicts do not count as deliv
     requests++;
     return 'pause';
   };
-  for (const model of ['sol', 'fable', 'neon']) {
+  for (const model of ['astra', 'fable', 'neon']) {
     opts.binding.modelSpecId = model;
     await assert.rejects(invokeRoleAgent(opts), /截断/);
   }
-  opts.binding.modelSpecId = 'sol';
+  opts.binding.modelSpecId = 'astra';
   await assert.rejects(invokeRoleAgent(opts), /空回复/);
   for (const purposeTag of ['stage1_plan', 'cross_review_carbon', 'final_audit_astra', 'sop_pre_destructive_audit', 'sop_post_audit_carbon']) {
     await assert.rejects(invokeRoleAgent({ ...opts, purposeTag }), /缺少有效结构/);
@@ -140,7 +140,7 @@ test('graph waits, remembers retry only for this repo, asks again then clears th
     switches: { ...DEFAULT_AUTOMATION_SWITCHES, enableAutoSopRouting: false },
     workflowGraph: { id: 'delivery', name: 'delivery', nodes: [makeWorkflowNode('task_input', 'task'),
       makeWorkflowNode('coder', 'worker'), makeWorkflowNode('delivery_output', 'done'),
-      ...(parallel ? [makeWorkflowNode('coder', 'second', 0, 0, '另一模型', { modelSpecId: 'sol' })] : [])],
+      ...(parallel ? [makeWorkflowNode('coder', 'second', 0, 0, '另一模型', { modelSpecId: 'claude-opus-5-5' })] : [])],
     edges: [{ id: 'start', source: 'task', sourcePort: 'task', target: 'worker', targetPort: 'task' },
       { id: 'end', source: 'worker', sourcePort: 'workspace', target: 'done', targetPort: 'workspace' },
       ...(parallel ? [{ id: 'second-start', source: 'task', sourcePort: 'task', target: 'second', targetPort: 'task' },

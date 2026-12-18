@@ -131,7 +131,7 @@ export function workflowSmokeScript(): string {
     await wait(composerMenu, 'route menu missing');
     click('[data-workflow-library]', composerMenu());
     const library = await wait(() => document.querySelector('[data-workflow-catalog]'), 'library did not open');
-    check(library.querySelectorAll('[data-library-entry]').length === 6, 'scenario list incomplete');
+    check(library.querySelectorAll('[data-library-entry]').length === 7 && library.querySelector('[data-library-entry="frontend"]'), 'scenario list incomplete');
     writeText(library.querySelector('input'), '论文');
     await wait(() => library.querySelectorAll('[data-library-entry]').length === 1 && library.querySelector('[data-library-entry="reproduce"]'), 'workflow search failed');
     click('button[aria-label="关闭"]', library);
@@ -372,7 +372,7 @@ export function workflowSmokeScript(): string {
       clickText('继续', document.querySelector('header'));
     });
     check(launched.executionMode === 'workflow_graph' && launched.workflowGraph?.id === imported.id &&
-      launched.nodeStates?.neon?.status === 'passed' && launched.status === 'ready_to_merge', 'dialogue did not run the selected graph');
+      launched.nodeStates?.coder?.status === 'passed' && launched.status === 'ready_to_merge', 'dialogue did not run the selected graph');
     await wait(() => document.querySelector('[data-thread-workflow-trigger]'), 'timeline workflow badge missing');
     click('[data-thread-workflow-trigger]');
     await wait(() => countNodes() === alternate.nodes.length, 'timeline badge did not open the monitor');

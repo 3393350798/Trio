@@ -187,7 +187,7 @@ async function testSchemeBParallelFullLoop(): Promise<void> {
     assert.equal(mergedRun.status, 'completed_merged');
     assert.ok(mergedRun.mergedCommitSha, 'Merged commit SHA should be saved');
 
-    // 4. Assert files from DeepSeek + Sol + Neon exist in main repo with the zero-division fix
+    // 4. Assert files from DeepSeek + Astra + Neon exist in main repo with the zero-division fix
     assert.ok(fs.existsSync(path.join(repoPath, 'README.md')), 'DeepSeek README.md missing in main repo');
     assert.ok(
       fs.existsSync(path.join(repoPath, 'config', 'app.config.json')),
@@ -199,7 +199,7 @@ async function testSchemeBParallelFullLoop(): Promise<void> {
     );
     assert.ok(
       fs.existsSync(path.join(repoPath, 'backend', 'service.ts')),
-      'Sol backend/service.ts missing in main repo',
+      'Astra backend/service.ts missing in main repo',
     );
     assert.ok(
       fs.existsSync(path.join(repoPath, 'frontend', 'client.ts')),
@@ -217,7 +217,7 @@ async function testSchemeBParallelFullLoop(): Promise<void> {
       'Telemetry must include DeepSeek auto_chore events',
     );
 
-    console.log('[E2E] PASS: Scheme B full loop (Plan consensus -> Parallel Neon∥Sol + on-demand DeepSeek -> Reject -> Rework -> Tri-Party PASS -> Final Audit -> Merge)');
+    console.log('[E2E] PASS: Scheme B full loop (Plan consensus -> Parallel Neon∥Astra + on-demand DeepSeek -> Reject -> Rework -> Tri-Party PASS -> Final Audit -> Merge)');
   } finally {
     db.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -242,7 +242,7 @@ async function testSchemeACommanderWithHotSwap(): Promise<void> {
   try {
     const bindings = createDefaultRoleBindings('dry_run_sim');
     const created = await orchestrator.createAndStartRun({
-      instruction: '方案 A 演练：Neon 指挥 Sol 全栈施工，按需委派简单任务给 DeepSeek',
+      instruction: '方案 A 演练：Neon 指挥 Astra 全栈施工，按需委派简单任务给 DeepSeek',
       repoPath,
       topology: 'scheme_a',
       roleBindings: bindings,
@@ -272,7 +272,7 @@ async function testSchemeACommanderWithHotSwap(): Promise<void> {
     assert.ok(round1.autoChoreSummary, 'DeepSeek auto_chore should run in Scheme A');
     assert.ok(
       (round1.commanderDispatches?.length || 0) >= 2,
-      'Neon commander should dispatch Sol for initial build and rework',
+      'Neon commander should dispatch Astra for initial build and rework',
     );
     assert.equal(round1.crossReviews.length, 2, 'Scheme A should enforce tri-party rework');
     assert.equal(round1.crossReviews[1].gatePassed, true);
@@ -287,7 +287,7 @@ async function testSchemeACommanderWithHotSwap(): Promise<void> {
     );
 
     const svcContent = fs.readFileSync(path.join(repoPath, 'backend', 'service.ts'), 'utf-8');
-    assert.ok(svcContent.includes('items.length === 0'), 'Scheme A Sol rework fix must be merged');
+    assert.ok(svcContent.includes('items.length === 0'), 'Scheme A Astra rework fix must be merged');
 
     console.log('[E2E] PASS: Scheme A full loop + runtime DeepSeek hot-swap + auto-merge');
   } finally {
@@ -1833,7 +1833,7 @@ async function testStageConfigAndPresets(): Promise<void> {
     assert.equal(expressReady.callsBySlot?.executor_lead, 1, 'Only executor_lead (Neon) should run');
     assert.equal(expressReady.callsBySlot?.planner, undefined, 'Stage 1 planner must be skipped');
     assert.equal(expressReady.callsBySlot?.auto_chore, undefined, 'No DeepSeek tool call without delegation');
-    assert.equal(expressReady.callsBySlot?.backend_builder, undefined, 'Sol must be skipped in lead_only');
+    assert.equal(expressReady.callsBySlot?.backend_builder, undefined, 'Astra must be skipped in lead_only');
     assert.equal(expressReady.callsBySlot?.reviewer_arch, undefined, 'Stage 3A Carbon review must be skipped');
     assert.equal(expressReady.callsBySlot?.auditor_algo_core, undefined, 'Stage 3B & 4 Astra must be skipped');
     assert.equal(expressReady.rounds.length, 1);
@@ -2025,7 +2025,7 @@ async function testStageConfigAndPresets(): Promise<void> {
       }), 'app_config');
       const migrated = db.getConfig();
       assert.equal(migrated.defaultTopology, 'scheme_a');
-      assert.equal(TOPOLOGY_PRESETS[migrated.defaultTopology].shortTag, '方案 A：Neon 指挥 Sol');
+      assert.equal(TOPOLOGY_PRESETS[migrated.defaultTopology].shortTag, '方案 A：Neon 指挥 Astra');
       assert.equal(migrated.defaultSwitches.enableDeepseekAutoChore, false);
       assert.deepEqual(migrated.defaultStageConfig, STAGE_PRESETS.full_rigor.config);
 
@@ -3373,7 +3373,7 @@ function testWorkflowShareCodec(): void {
   const graph = structuredClone(BUILTIN_WORKFLOW_TEMPLATES[0]);
   graph.id = 'custom-workflow';
   graph.name = '跨端工作流 / α';
-  const coder = graph.nodes.find((node) => node.id === 'sol')!;
+  const coder = graph.nodes.find((node) => node.id === 'astra')!;
   const verify = graph.nodes.find((node) => node.id === 'verify')!;
   coder.x += 73;
   coder.y -= 21;
@@ -3411,7 +3411,7 @@ function testWorkflowShareCodec(): void {
 }
 
 async function testWorkflowCatalogAndLocalModels(): Promise<void> {
-  assert.equal(CATALOG.length, 18);
+  assert.equal(CATALOG.length, 19);
   for (const preset of CATALOG) {
     const copy = importShareableWorkflow(exportShareableWorkflow(preset).shareCode).graph;
     assertRunnableWorkflow(copy);
@@ -3419,7 +3419,7 @@ async function testWorkflowCatalogAndLocalModels(): Promise<void> {
   }
   assert.equal(routeWorkflow({ instruction: '修改按钮颜色' }).graph.id, 'quick_edit');
   assert.equal(routeWorkflow({ instruction: '修复空列表崩溃' }).graph.id, 'tier1_1');
-  assert.equal(routeWorkflow({ instruction: '新增前后端接口' }).graph.id, 'tier2_astra_3');
+  assert.equal(routeWorkflow({ instruction: '新增前后端接口' }).graph.id, 'tier2_fable_3');
   const high = routeWorkflow({ instruction: '数据库迁移和支付权限变更', budget: 2 });
   assert.equal(high.label, '三方全审');
   assert.equal(high.graph.nodes.find(node => node.kind === 'delivery_output')?.config.requireVerification, true);
@@ -3531,15 +3531,24 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
       }
     }
     assert.equal(db.resolveModelSpec('fable').displayName, 'Claude Fable 5.2');
-    assert.equal(db.resolveModelSpec('terra').cliModelId, 'gpt-6.1-terra');
+    assert.equal(db.resolveModelSpec('terra').cliModelId, 'gpt-6.3-astra');
     const split = structuredClone(WORKFLOW_TIER_CATALOG.tier2.fable[2]);
     split.nodes.find((n) => n.id === 'plan-gate')!.config.requireHumanApproval = false;
     const dispatched = await create(split, '并行完成后端与前端', 'dispatch');
     const merged = await waitForRunStatus(orchestrator, db, dispatched.id, ['ready_to_merge'], 90000);
     assert.equal(merged.finalAudit?.auditorModel, 'Claude Fable 5.2');
     assert.deepEqual(merged.finalChangedFiles?.sort(), ['backend/service.ts', 'frontend/client.ts']);
-    for (const id of ['sol', 'opus']) assert.equal(merged.nodeStates?.[id].status, 'passed');
-    console.log('[E2E] PASS: 12 tier presets, Fable final audit and independent Sol/Opus worktree dispatch');
+    for (const id of ['astra', 'opus']) assert.equal(merged.nodeStates?.[id].status, 'passed');
+    console.log('[E2E] PASS: 12 tier presets, Fable final audit and independent Astra/Opus worktree dispatch');
+
+    const design = routeWorkflow({ instruction: '新增仪表盘页面' }).graph;
+    design.nodes.find(node => node.id === 'plan-gate')!.config.requireHumanApproval = false;
+    const designRun = await create(design, '新增仪表盘页面', 'design');
+    const delivered = await waitForRunStatus(orchestrator, db, designRun.id, ['ready_to_merge'], 60_000);
+    assert.deepEqual(delivered.finalChangedFiles, ['frontend/direct.ts']);
+    assert.match(delivered.finalDiffPatch ?? '', /claude-opus-5-5/);
+    assert.equal(delivered.finalAudit?.auditorModel, 'GPT-6.3 Astra');
+    console.log('[E2E] PASS: Opus implements the UI and GPT-6.3 Astra performs final review');
 
     const custom = minimalWorkflow();
     const advisor = makeWorkflowNode('custom_agent', 'advisor', 0, 0, '分析顾问', {
@@ -3659,7 +3668,7 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
     assert.equal(waiting.planAuditHistory[0].consensusPassed, false);
     assert.equal(waiting.planAuditHistory[1].workflowReports?.length, 2);
     assert.equal(waiting.nodeStates?.['plan-gate'].status, 'waiting');
-    assert.equal(waiting.nodeStates?.sol.status, 'pending');
+    assert.equal(waiting.nodeStates?.astra.status, 'pending');
     await orchestrator.approvePlanAndContinue(created.id);
     const result = await waitForRunStatus(orchestrator, db, created.id, ['ready_to_merge'], 90_000);
     orchestrator.off('run_updated', observe);
@@ -3756,12 +3765,12 @@ async function testExecutableWorkflowGraphs(): Promise<void> {
     const parallel = minimalWorkflow();
     const neon = parallel.nodes.find((node) => node.id === 'neon')!;
     neon.config.allowedWritePrefixes = ['frontend'];
-    parallel.nodes.push(makeWorkflowNode('coder', 'sol', 350, 500, '并行后端', {
+    parallel.nodes.push(makeWorkflowNode('coder', 'astra', 350, 500, '并行后端', {
       allowedWritePrefixes: ['backend'], isolatedWorktree: true,
     }));
     parallel.edges.push(
-      { id: 'sol-task', source: 'task', sourcePort: 'task', target: 'sol', targetPort: 'task' },
-      { id: 'sol-work', source: 'sol', sourcePort: 'workspace', target: 'delivery', targetPort: 'workspace' },
+      { id: 'astra-task', source: 'task', sourcePort: 'task', target: 'astra', targetPort: 'task' },
+      { id: 'astra-work', source: 'astra', sourcePort: 'workspace', target: 'delivery', targetPort: 'workspace' },
     );
     orchestrator.on('run_updated', observe);
     const dual = await create(parallel, '并行落地前端与后端', 'dual');
@@ -3840,7 +3849,7 @@ async function testGraphCommanderBypassAndFollowUps(): Promise<void> {
     const graph = structuredClone(BUILTIN_WORKFLOW_TEMPLATES[0]);
     graph.nodes.find((node) => node.id === 'commander')!.bypassed = true;
     // Route the plan through the bypassed directive source, and keep one code reviewer on a separate plan branch.
-    graph.edges = graph.edges.filter((edge) => !(edge.target === 'sol' && edge.targetPort === 'plan') &&
+    graph.edges = graph.edges.filter((edge) => !(edge.target === 'astra' && edge.targetPort === 'plan') &&
       !(edge.target === 'eng' && edge.source === 'verify'));
     const created = await create(graph, 'commander-bypassed');
     await waitForRunStatus(orchestrator, db, created.id, ['waiting_plan_approval']);
@@ -3848,7 +3857,7 @@ async function testGraphCommanderBypassAndFollowUps(): Promise<void> {
     const ready = await waitForRunStatus(orchestrator, db, created.id, ['ready_to_merge', 'waiting_human_arbitration'], 60_000);
     assert.equal(ready.nodeStates?.commander.status, 'bypassed');
     assert.equal(ready.nodeStates?.commander.calls, undefined);
-    assert.equal(ready.nodeStates?.sol.status, 'passed', 'A bypassed commander must not bypass its coder');
+    assert.equal(ready.nodeStates?.astra.status, 'passed', 'A bypassed commander must not bypass its coder');
     assert.equal(ready.status, 'ready_to_merge');
     assert.equal(ready.executionMode, 'workflow_graph');
     assert.ok(fs.existsSync(path.join(ready.worktreePath, 'backend/service.ts')));
@@ -3861,7 +3870,7 @@ async function testGraphCommanderBypassAndFollowUps(): Promise<void> {
     assert.equal(followUp.workflowRuntime?.roundIndex, 1);
     assert.equal(followUp.followUps?.[0].roundIndex, 2);
     assert.equal(followUp.callsBySlot?.planner, ready.callsBySlot?.planner);
-    assert.equal(followUp.nodeStates?.sol.status, 'passed');
+    assert.equal(followUp.nodeStates?.astra.status, 'passed');
     assert.equal(followUp.rounds[0].verificationStatus, 'passed');
     assert.equal(followUp.nodeStates?.verify.status, 'skipped');
     assert.equal(followUp.rounds[1].verificationStatus, 'skipped');
