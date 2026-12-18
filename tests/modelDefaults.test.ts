@@ -71,7 +71,11 @@ test('route by task, keep review independent of the main writer and honor budget
   assert.deepEqual(writers('新增仪表盘页面'), ['claude-opus-5-5']);
   assert.deepEqual(writers('新增前后端接口'), ['astra', 'claude-opus-5-5']);
   assert.deepEqual(writers('新增前后端接口', 8), ['astra']);
-  assert.equal(route('新增前后端接口').find(node => node.kind === 'commander')?.config.modelSpecId, 'neon');
+  for (const request of ['新增前后端接口', '跨模块重构', '对全项目进行分阶段改造']) {
+    const nodes = route(request);
+    assert.equal(nodes.find(node => node.kind === 'commander')?.config.modelSpecId, 'carbon', request);
+    assert.equal(nodes.find(node => node.id === 'arch')?.config.modelSpecId, 'neon', request);
+  }
   for (const [request, reviewer] of [['新增搜索接口', 'fable'], ['开发前端界面', 'astra']]) {
     const graph = route(request);
     assert.deepEqual(graph.filter(node => node.kind === 'reviewer' && !node.id.startsWith('plan-')).map(node => node.config.modelSpecId), ['carbon', reviewer]);
@@ -80,6 +84,28 @@ test('route by task, keep review independent of the main writer and honor budget
   const risk = routeWorkflow({ instruction: '实现支付界面及权限校验' });
   assert.equal(risk.label, '三方全审');
   assert.equal(risk.graph.nodes.find(node => node.kind === 'delivery_output')?.config.finalAuditorModelSpecId, 'fable');
+});
+
+test('Carbon coordinates multi-step work, Neon checks contracts and saved commanders keep their model', () => {
+  assert.equal(makeWorkflowNode('commander', 'lead').config.modelSpecId, 'carbon');
+  const coordinated = CATALOG.filter(graph => graph.nodes.some(node => node.kind === 'commander'));
+  assert.ok(coordinated.some(graph => graph.id === 'fullstack'));
+  assert.ok(coordinated.some(graph => graph.id === 'refactor'));
+  assert.match(coordinated.find(graph => graph.id === 'fullstack')!.nodes.find(node => node.id === 'arch')!.config.customPrompt!, /失败重试/);
+  for (const graph of coordinated) {
+    const commander = graph.nodes.find(node => node.kind === 'commander')!;
+    assert.equal(commander.config.modelSpecId, 'carbon', graph.id);
+    assert.match(commander.title, /Carbon/);
+    const review = graph.nodes.find(node => node.id === 'arch')!;
+    assert.equal(review.config.modelSpecId, 'neon', graph.id);
+    assert.match(review.config.customPrompt!, /独立对照/);
+    assert.ok(graph.nodes.filter(node => node.kind === 'reviewer').every(node => node.config.modelSpecId !== 'carbon'));
+  }
+  const graph = structuredClone(coordinated[0]);
+  const saved = graph.nodes.find(node => node.kind === 'commander')!;
+  Object.assign(saved.config, { modelSpecId: 'neon', customPrompt: '只拆 UI' });
+  const restored = importShareableWorkflow(JSON.stringify({ format: 'trio.workflow.v1', graph }));
+  assert.deepEqual(restored.graph.nodes.find(node => node.id === saved.id), saved);
 });
 
 test('a single coder receives both task lists, including old saved plans', () => {
