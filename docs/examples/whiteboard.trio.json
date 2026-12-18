@@ -32,12 +32,12 @@
           "modelSpecId": "neon",
           "channel": "dry_run_sim",
           "thinkingLevel": "",
-          "customPrompt": "先确定便签与操作的标识，再将同步服务分配给 sol，离线队列分配给 opus。",
+          "customPrompt": "先确定便签与操作的标识，再将同步服务分配给 astra，离线队列分配给 opus。",
           "maxSteps": 4
         }
       },
       {
-        "id": "sol",
+        "id": "astra",
         "kind": "coder",
         "title": "后端 · 同步服务",
         "x": 363,
@@ -45,7 +45,7 @@
         "bypassed": false,
         "collapsed": false,
         "config": {
-          "modelSpecId": "sol",
+          "modelSpecId": "astra",
           "channel": "dry_run_sim",
           "thinkingLevel": "",
           "customPrompt": "只修改 backend/。重放离线操作时保留删除结果，同一操作编号只处理一次。",
@@ -152,10 +152,10 @@
         "targetPort": "task"
       },
       {
-        "id": "lead-sol",
+        "id": "lead-astra",
         "source": "lead",
         "sourcePort": "directive",
-        "target": "sol",
+        "target": "astra",
         "targetPort": "directive"
       },
       {
@@ -166,15 +166,15 @@
         "targetPort": "directive"
       },
       {
-        "id": "sol-deletion",
-        "source": "sol",
+        "id": "astra-deletion",
+        "source": "astra",
         "sourcePort": "workspace",
         "target": "deletion",
         "targetPort": "workspace"
       },
       {
-        "id": "sol-duplicate",
-        "source": "sol",
+        "id": "astra-duplicate",
+        "source": "astra",
         "sourcePort": "workspace",
         "target": "duplicate",
         "targetPort": "workspace"
@@ -194,8 +194,8 @@
         "targetPort": "workspace"
       },
       {
-        "id": "sol-gate",
-        "source": "sol",
+        "id": "astra-gate",
+        "source": "astra",
         "sourcePort": "workspace",
         "target": "gate",
         "targetPort": "workspace"

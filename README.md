@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>你的 AI 研发团队，由你编排。</strong><br>
-  Gemini 拆任务，Codex 写后端，Claude 写前端。谁来复核、何时返工，都能在画布上安排。
+  Gemini Neon 拆任务，GPT-6.3 Astra 写后端和算法，Claude Opus 做界面。谁来复核、何时返工，都能在画布上安排。
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-3974c5?style=flat-square" alt="Windows x64"></a>
   <a href="#下载与安装"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon-494e59?style=flat-square" alt="macOS Apple Silicon"></a>
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Linux-x64-b46824?style=flat-square" alt="Linux x64"></a>
-  <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-18-8966c4?style=flat-square" alt="18 套内置工作流"></a>
+  <a href="./WORKFLOWS.md"><img src="https://img.shields.io/badge/workflows-19-8966c4?style=flat-square" alt="19 套内置工作流"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-8d567a?style=flat-square" alt="AGPL-3.0-only"></a>
   <a href="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml"><img src="https://github.com/ZaneLiu114514/Trio/actions/workflows/desktop.yml/badge.svg" alt="桌面端构建与测试"></a>
 </p>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <img src="./docs/images/canvas.png" width="100%" alt="Trio 工作流画布：前后端并行开发，两位审查员分别检查删除冲突和重复提交，最后由人确认合并">
-  <br><sub>实机截图，模型响应为模拟 · <a href="./docs/examples/whiteboard.trio.json">获取白板工作流</a></sub>
+  <br><sub>旧版实机截图，模型响应为模拟 · <a href="./docs/examples/whiteboard.trio.json">获取白板工作流（当前源码版）</a></sub>
 </p>
 
 Trio 是一款桌面端 AI 编程工具。改个按钮颜色，直接在对话里提需求就行。遇到跨模块的任务，你可以像在 ComfyUI 里一样拖节点、连线，让前后端在**独立的 Git 工作树**里并行开发，再交给不同模型复核。每个模型节点也可以单独接入本地模型。
@@ -86,9 +86,13 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 
 ## 工作流怎么选
 
+`main` 分支的内置 GPT 已统一为 `gpt-6.3-astra`。旧工作流中的 Sol、Terra 和旧版 Astra 会自动映射，原连线和自定义提示词保留。以下新分工和「界面设计与交互」模板尚未包含在 v1.3.0 安装包中。详见[工作流手册](./WORKFLOWS.md#选择流程)。
+
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
 | 改一处样式或修一个小问题 | 用「智能路由」。输入需求后，发送前就能看到推荐流程、选择理由和预计最低调用次数。 |
+| 设计新页面和交互 | 选「界面设计与交互」，Opus 负责实现，Carbon 和 Astra 复核。 |
+| 新增后端接口 | 默认由 Astra 编码，Carbon 和 Fable 复核。 |
 | 让前后端同时开工 | 在「工作流库」中复制编辑「前后端协作」。两个编码节点分别在独立的 Git 工作树里修改代码，合流后再联调。 |
 | 让不同模型各查一件事 | 在画布中点节点 →「编辑节点详细参数」，设置模型、审查重点和提示词。意见汇总后，按流程返工或交给人裁决。 |
 | 测试没跑就暂停交付 | 在终端校验节点填写项目自己的测试命令，在交付节点打开「缺少验证时暂停交付」。时间线区分通过、失败、未执行和人工豁免。 |
@@ -104,7 +108,7 @@ New-Item -ItemType Directory -Name trio-whiteboard -ErrorAction Stop | ForEach-O
 </details>
 
 <details>
-<summary><strong>看实机：6 套场景模板和 12 套分级流程</strong></summary>
+<summary><strong>工作流库：7 套场景模板和 12 套分级流程（截图为旧版）</strong></summary>
 
 <p align="center"><img src="./docs/images/templates.png" width="720" alt="工作流库的场景模板：轻改、前后端协作、论文算法复现、嵌入式固件、跨模块重构、回归测试与修复"></p>
 
