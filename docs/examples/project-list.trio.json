@@ -1,0 +1,393 @@
+{
+  "format": "trio.workflow.v1",
+  "name": "项目列表 · 搜索与分页",
+  "description": "零配额演练：Carbon 拆分前后端任务，Astra 负责接口，Opus 负责界面，Neon 与 Fable 独立复核；不执行终端校验，不自动合并。",
+  "exportedAt": "2026-12-19T14:39:30.834Z",
+  "nodeCount": 13,
+  "edgeCount": 25,
+  "graph": {
+    "id": "project-list-search",
+    "name": "项目列表 · 搜索与分页",
+    "description": "零配额演练：Carbon 拆分前后端任务，Astra 负责接口，Opus 负责界面，Neon 与 Fable 独立复核；不执行终端校验，不自动合并。",
+    "nodes": [
+      {
+        "id": "task",
+        "kind": "task_input",
+        "title": "项目列表需求",
+        "x": 60,
+        "y": 70,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {}
+      },
+      {
+        "id": "planner",
+        "kind": "planner",
+        "title": "Carbon 顶层规划",
+        "x": 400,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "carbon",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "拆分项目列表搜索、分页、空状态和接口契约，明确前后端文件范围；先给出可回退的实现顺序。"
+        }
+      },
+      {
+        "id": "tools",
+        "kind": "tool_agent",
+        "title": "DeepSeek 按需工具",
+        "x": 60,
+        "y": 430,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "deepseek",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "",
+          "toolName": "delegate_deepseek_chore"
+        }
+      },
+      {
+        "id": "verify",
+        "kind": "shell_verify",
+        "title": "终端自动校验",
+        "x": 2100,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "commands": [],
+          "usePlanVerificationCommands": false,
+          "untrustedFromImport": false
+        }
+      },
+      {
+        "id": "arch",
+        "kind": "reviewer",
+        "title": "Neon · 契约与边界复核",
+        "x": 2440,
+        "y": 70,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "neon",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "独立对照原始需求、接口契约和实际改动，逐项检查关键词切换、分页边界、空结果与前后端一致性；不要把派单说明当成通过依据。",
+          "auditFocus": "architecture"
+        }
+      },
+      {
+        "id": "code-gate",
+        "kind": "code_consensus_gate",
+        "title": "代码会审与返工门禁",
+        "x": 2780,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "strictMajorBlock": true,
+          "enableCrossRebuttal": true,
+          "maxReworkLoops": 3
+        }
+      },
+      {
+        "id": "delivery",
+        "kind": "delivery_output",
+        "title": "终局签发与交付",
+        "x": 3120,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "enableFinalAudit": false,
+          "finalAuditorModelSpecId": "fable",
+          "finalAuditorThinking": "high",
+          "autoMergeOnPass": false,
+          "requireVerification": false
+        }
+      },
+      {
+        "id": "plan-gate",
+        "kind": "plan_consensus_gate",
+        "title": "方案共审门禁",
+        "x": 1080,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "maxLoops": 3,
+          "strictMajorBlock": true,
+          "requireHumanApproval": true
+        }
+      },
+      {
+        "id": "plan-fable",
+        "kind": "reviewer",
+        "title": "Fable · 工程与交互复核",
+        "x": 740,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "fable",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "独立检查错误恢复、键盘操作、加载状态、响应式布局和实现复杂度，指出缺少的真实验证。",
+          "auditFocus": "engineering_security"
+        }
+      },
+      {
+        "id": "eng",
+        "kind": "reviewer",
+        "title": "Fable · 工程与交互复核",
+        "x": 2440,
+        "y": 430,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "fable",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "独立检查错误恢复、键盘操作、加载状态、响应式布局和实现复杂度，指出缺少的真实验证。",
+          "auditFocus": "engineering_security"
+        }
+      },
+      {
+        "id": "commander",
+        "kind": "commander",
+        "title": "Carbon 前后端分派",
+        "x": 1420,
+        "y": 250,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "carbon",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "拆分项目列表搜索、分页、空状态和接口契约，明确前后端文件范围；先给出可回退的实现顺序。",
+          "maxSteps": 4
+        }
+      },
+      {
+        "id": "astra",
+        "kind": "coder",
+        "title": "Astra 后端 · 项目接口",
+        "x": 1760,
+        "y": 70,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "astra",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "只修改 backend/。实现项目查询接口、关键词过滤、分页参数和空结果返回；固定接口契约并补充边界处理。",
+          "allowedWritePrefixes": [
+            "backend"
+          ],
+          "isolatedWorktree": true
+        }
+      },
+      {
+        "id": "opus",
+        "kind": "coder",
+        "title": "Opus 前端 · 搜索分页",
+        "x": 1760,
+        "y": 430,
+        "bypassed": false,
+        "collapsed": false,
+        "config": {
+          "modelSpecId": "claude-opus-5-5",
+          "channel": "dry_run_sim",
+          "thinkingLevel": "",
+          "customPrompt": "只修改 frontend/。实现搜索框、分页控件、关键词变化回到第一页和清晰的空结果状态；保持桌面与窄屏可用。",
+          "allowedWritePrefixes": [
+            "frontend"
+          ],
+          "isolatedWorktree": true
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "edge-1",
+        "source": "task",
+        "sourcePort": "task",
+        "target": "planner",
+        "targetPort": "task"
+      },
+      {
+        "id": "edge-2",
+        "source": "verify",
+        "sourcePort": "workspace",
+        "target": "code-gate",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-3",
+        "source": "verify",
+        "sourcePort": "verify_log",
+        "target": "code-gate",
+        "targetPort": "verify_log"
+      },
+      {
+        "id": "edge-4",
+        "source": "code-gate",
+        "sourcePort": "workspace",
+        "target": "delivery",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-5",
+        "source": "planner",
+        "sourcePort": "plan",
+        "target": "plan-gate",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-6",
+        "source": "planner",
+        "sourcePort": "plan",
+        "target": "plan-fable",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-7",
+        "source": "plan-fable",
+        "sourcePort": "verdict",
+        "target": "plan-gate",
+        "targetPort": "verdicts"
+      },
+      {
+        "id": "edge-8",
+        "source": "plan-gate",
+        "sourcePort": "plan",
+        "target": "commander",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-9",
+        "source": "tools",
+        "sourcePort": "tool_bus",
+        "target": "commander",
+        "targetPort": "tools"
+      },
+      {
+        "id": "edge-10",
+        "source": "plan-gate",
+        "sourcePort": "plan",
+        "target": "astra",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-11",
+        "source": "tools",
+        "sourcePort": "tool_bus",
+        "target": "astra",
+        "targetPort": "tools"
+      },
+      {
+        "id": "edge-12",
+        "source": "astra",
+        "sourcePort": "workspace",
+        "target": "verify",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-13",
+        "source": "commander",
+        "sourcePort": "directive",
+        "target": "astra",
+        "targetPort": "directive"
+      },
+      {
+        "id": "edge-14",
+        "source": "plan-gate",
+        "sourcePort": "plan",
+        "target": "opus",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-15",
+        "source": "tools",
+        "sourcePort": "tool_bus",
+        "target": "opus",
+        "targetPort": "tools"
+      },
+      {
+        "id": "edge-16",
+        "source": "opus",
+        "sourcePort": "workspace",
+        "target": "verify",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-17",
+        "source": "commander",
+        "sourcePort": "directive",
+        "target": "opus",
+        "targetPort": "directive"
+      },
+      {
+        "id": "edge-18",
+        "source": "plan-gate",
+        "sourcePort": "plan",
+        "target": "arch",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-19",
+        "source": "verify",
+        "sourcePort": "workspace",
+        "target": "arch",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-20",
+        "source": "verify",
+        "sourcePort": "verify_log",
+        "target": "arch",
+        "targetPort": "verify_log"
+      },
+      {
+        "id": "edge-21",
+        "source": "arch",
+        "sourcePort": "verdict",
+        "target": "code-gate",
+        "targetPort": "verdicts"
+      },
+      {
+        "id": "edge-22",
+        "source": "plan-gate",
+        "sourcePort": "plan",
+        "target": "eng",
+        "targetPort": "plan"
+      },
+      {
+        "id": "edge-23",
+        "source": "verify",
+        "sourcePort": "workspace",
+        "target": "eng",
+        "targetPort": "workspace"
+      },
+      {
+        "id": "edge-24",
+        "source": "verify",
+        "sourcePort": "verify_log",
+        "target": "eng",
+        "targetPort": "verify_log"
+      },
+      {
+        "id": "edge-25",
+        "source": "eng",
+        "sourcePort": "verdict",
+        "target": "code-gate",
+        "targetPort": "verdicts"
+      }
+    ]
+  }
+}
